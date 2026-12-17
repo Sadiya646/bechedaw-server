@@ -1,8 +1,9 @@
 import express from "express";
 import cors from "cors";
 import dotenv from "dotenv";
+import { ObjectId } from "mongodb";
 import { toNodeHandler } from "better-auth/node";
-import { connectDB } from "./lib/db.js";
+import { connectDB ,db} from "./lib/db.js";
 import { auth } from "./lib/auth.js";
 
 dotenv.config();
@@ -126,13 +127,14 @@ app.post("/api/listings", async(req,res)=>{
       status:"active",
       createdAt:new Date(),
 
-    },
+    }
 
     const result=await db.collection("listings").insertOne(newListing);
     res.status(201).json({_id:result.insertedId,...newListing});
-  }catch(err){
-    res.status(500).json({error:"Failed to create listing"});
-  }
+  }catch (err) {
+  console.error("POST /api/listings error:", err);
+  res.status(500).json({ error: err.message || "Failed to create listing" });
+}
 })
 
 
