@@ -28,6 +28,23 @@ app.get("/", (_req, res) => {
   res.json({ status: "ok", message: "Bechedaw API running" });
 });
 
+//get all categories
+app.get("/api/categories",async(req,res)=>{
+  try{
+    const categories=await db.collection("categories").find().toArray();
+    res.json(categories);
+
+  }catch(err){
+    res.status(500).json({error:"Failed to fetch categories"});
+  }
+})
+
+
+
+
+
+
+
 async function start() {
   await connectDB();
   app.listen(PORT, () => {
