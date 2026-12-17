@@ -137,7 +137,17 @@ app.post("/api/listings", async(req,res)=>{
 }
 })
 
-
+//5.. get listings by seller id
+app.get("/api/seller/listings/:sellerId",async(req,res)=>{
+  try{
+    const{sellerId}=req.params;
+    const items=await db.collection("listings").find({sellerId,status:{$ne:"deleted"}}).sort({createdAt:-1}).toArray();
+    res.json(items);
+  }catch(err){
+    console.error("GET /api/seller/listings error:",err);
+    res.status(500).json({error:"Failed to fetch seller listings"});
+  }
+})
 
 
 
