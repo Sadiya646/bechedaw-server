@@ -106,6 +106,33 @@ app.get("/api/listings/:id",async(req,res)=>{
   }catch(err){
     res.status(500).json({error:"Failed to fetch listing"});
   }
+});
+
+//4. create new listing (seller)
+
+app.post("/api/listings", async(req,res)=>{
+  try{
+    const body=req.body;
+    const newListing={
+      title:body.title,
+      description:body.description,
+      price:Number(body.price),
+      category:body.category,
+      condition:body.condition||"Used",
+      location:body.location,
+      images:body.images||[],
+      sellerId:body.sellerId,
+      sellerName:body.sellerName,
+      status:"active",
+      createdAt:new Date(),
+
+    },
+
+    const result=await db.collection("listings").insertOne(newListing);
+    res.status(201).json({_id:result.insertedId,...newListing});
+  }catch(err){
+    res.status(500).json({error:"Failed to create listing"});
+  }
 })
 
 
