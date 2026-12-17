@@ -93,7 +93,20 @@ if (condition && condition !== "all") {
   }
 })
 
-
+//3. get single listing by id
+app.get("/api/listings/:id",async(req,res)=>{
+  try{
+    const{id}=req.params;
+    const filter=ObjectId.isValid(id)?{_id:new ObjectId(id)}:{_id:id};
+    const listing=await db.collection("listings").findOne(filter);
+    if(!listing){
+      return res.status(404).json({error:"Listing not found"});
+    }
+    res.json(listing);
+  }catch(err){
+    res.status(500).json({error:"Failed to fetch listing"});
+  }
+})
 
 
 
