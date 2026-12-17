@@ -38,6 +38,63 @@ app.get("/api/categories",async(req,res)=>{
     res.status(500).json({error:"Failed to fetch categories"});
   }
 })
+//get all Listings(with search, category sort pagination)
+ app.get("/api/listings", async(req,res)=>{
+try{
+  const{
+    search="",
+    category="",
+    page=1,
+    limit=10,
+    condition="",
+    sort="newest"
+  }=req.query;
+
+const query={status:{$ne:"deleted"}};
+if(search.trim()){
+  query.$or=[
+    {title:{$regex:search.trim(),$options:"i"}},
+    {description:{$regex:search.trim(),$options:"i"}},
+    {location:{$regex:search.trim(),$options:"i"}}
+  ]
+}
+
+if(category && category !=="all"){
+  query.category=category;
+}
+if (condition && condition !== "all") {
+      query.condition = condition;
+    }
+
+    let sortOption={
+      createdAt:-1
+    }
+    if(sort==="price_asc")sortOption={price:1};
+    if(sort==="price_desc")sortOption={price:-1};
+
+    const pageNum=Math.max(1,parseInt(page,10)||1);
+    const limitNum=Math.max(1,parseInt(limit,10)||12);
+    const skip=(pageNum-1)*limitNum;
+
+    const [items,totalCount] = await Promise.all([
+      db.collection("listings").find(query).sort(sortOption).skip(skip).limit(limitNum).toArray(),
+      db.collection("listings").countDocuments(query)
+    ]);
+    res.json({
+      items,
+      total: totalCount,
+      page:pageNum,
+      totalPages:Math.ceil(totalCount/limitNum)
+    })
+
+  } catch (err) {
+    console.error("Error fetching listings:", err);
+    res.status(500).json({ error: "Failed to fetch listings" });
+  }
+})
+
+
+
 
 
 
