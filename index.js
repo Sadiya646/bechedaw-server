@@ -679,6 +679,22 @@ app.get("/api/admin/stats", async (req, res) => {
 });
 
 
+// 20. Admin: Get all Seller Applications
+app.get("/api/admin/seller-applications", async (req, res) => {
+  try {
+    const apps = await db
+      .collection("sellerApplications")
+      .find({})
+      .sort({ createdAt: -1 })
+      .toArray();
+    res.json(apps);
+  } catch (err) {
+    console.error("GET /api/admin/seller-applications error:", err);
+    res.status(500).json({ error: "Failed to load seller applications." });
+  }
+});
+
+
 async function start() {
   await connectDB();
   app.listen(PORT, () => {
