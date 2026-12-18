@@ -227,7 +227,21 @@ app.post("/api/orders", async (req, res) => {
   }
 });
 
-
+// 9. Get Orders by Buyer ID
+app.get("/api/orders/buyer/:buyerId", async (req, res) => {
+  try {
+    const { buyerId } = req.params;
+    const orders = await db
+      .collection("orders")
+      .find({ buyerId })
+      .sort({ createdAt: -1 })
+      .toArray();
+    res.json(orders);
+  } catch (err) {
+    console.error("GET /api/orders/buyer error:", err);
+    res.status(500).json({ error: "Failed to fetch buyer orders" });
+  }
+});
 
 
 
