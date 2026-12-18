@@ -293,6 +293,18 @@ app.get("/api/wishlist/:userId", async (req, res) => {
   }
 });
 
+// 12. Check if a specific listing is in user's wishlist
+app.get("/api/wishlist/:userId/:listingId", async (req, res) => {
+  try {
+    const { userId, listingId } = req.params;
+    const existing = await db.collection("wishlists").findOne({ userId, listingId });
+    res.json({ saved: !!existing });
+  } catch (err) {
+    console.error("GET /api/wishlist/check error:", err);
+    res.status(500).json({ error: "Failed to check wishlist" });
+  }
+});
+
 
 async function start() {
   await connectDB();
