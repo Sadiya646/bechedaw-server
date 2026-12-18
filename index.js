@@ -277,6 +277,22 @@ app.post("/api/wishlist/toggle", async (req, res) => {
   }
 });
 
+// 11. Get User Wishlist by userId
+app.get("/api/wishlist/:userId", async (req, res) => {
+  try {
+    const { userId } = req.params;
+    const items = await db
+      .collection("wishlists")
+      .find({ userId })
+      .sort({ createdAt: -1 })
+      .toArray();
+    res.json(items);
+  } catch (err) {
+    console.error("GET /api/wishlist error:", err);
+    res.status(500).json({ error: "Failed to fetch wishlist" });
+  }
+});
+
 
 async function start() {
   await connectDB();
