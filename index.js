@@ -3,7 +3,7 @@ import cors from "cors";
 import dotenv from "dotenv";
 import { ObjectId } from "mongodb";
 import { toNodeHandler } from "better-auth/node";
-import { connectDB ,db} from "./lib/db.js";
+import { connectDB, db } from "./lib/db.js";
 import { auth } from "./lib/auth.js";
 
 dotenv.config();
@@ -29,132 +29,169 @@ app.get("/", (_req, res) => {
   res.json({ status: "ok", message: "Bechedaw API running" });
 });
 
-//get all categories
-app.get("/api/categories",async(req,res)=>{
-  try{
-    const categories=await db.collection("categories").find().toArray();
+// 1. Get all categories
+app.get("/api/categories", async (req, res) => {
+  try {
+    const categories = await db.collection("categories").find().toArray();
     res.json(categories);
-
-  }catch(err){
-    res.status(500).json({error:"Failed to fetch categories"});
+  } catch (err) {
+    res.status(500).json({ error: "Failed to fetch categories" });
   }
-})
-//get all Listings(with search, category sort pagination)
- app.get("/api/listings", async(req,res)=>{
-try{
-  const{
-    search="",
-    category="",
-    page=1,
-    limit=10,
-    condition="",
-    sort="newest"
-  }=req.query;
+});
 
-const query={status:{$ne:"deleted"}};
-if(search.trim()){
-  query.$or=[
-    {title:{$regex:search.trim(),$options:"i"}},
-    {description:{$regex:search.trim(),$options:"i"}},
-    {location:{$regex:search.trim(),$options:"i"}}
-  ]
-}
+// 2. Get all Listings (with search, category, sort, pagination)
+app.get("/api/listings", async (req, res) => {
+  try {
+    const {
+      search = "",
+      category = "",
+      page = 1,
+      limit = 10,
+      condition = "",
+      sort = "newest",
+    } = req.query;
 
-if(category && category !=="all"){
-  query.category=category;
-}
-if (condition && condition !== "all") {
+    const query = { status: { $ne: "deleted" } };
+    if (search.trim()) {
+      query.$or = [
+        { title: { $regex: search.trim(), $options: "i" } },
+        { description: { $regex: search.trim(), $options: "i" } },
+        { location: { $regex: search.trim(), $options: "i" } },
+      ];
+    }
+
+    if (category && category !== "all") {
+      query.category = category;
+    }
+    if (condition && condition !== "all") {
       query.condition = condition;
     }
 
-    let sortOption={
-      createdAt:-1
-    }
-    if(sort==="price_asc")sortOption={price:1};
-    if(sort==="price_desc")sortOption={price:-1};
+    let sortOption = { createdAt: -1 };
+    if (sort === "price_asc") sortOption = { price: 1 };
+    if (sort === "price_desc") sortOption = { price: -1 };
 
-    const pageNum=Math.max(1,parseInt(page,10)||1);
-    const limitNum=Math.max(1,parseInt(limit,10)||12);
-    const skip=(pageNum-1)*limitNum;
+    const pageNum = Math.max(1, parseInt(page, 10) || 1);
+    const limitNum = Math.max(1, parseInt(limit, 10) || 12);
+    const skip = (pageNum - 1) * limitNum;
 
-    const [items,totalCount] = await Promise.all([
-      db.collection("listings").find(query).sort(sortOption).skip(skip).limit(limitNum).toArray(),
-      db.collection("listings").countDocuments(query)
+    const [items, totalCount] = await Promise.all([
+      db
+        .collection("listings")
+        .find(query)
+        .sort(sortOption)
+        .skip(skip)
+        .limit(limitNum)
+        .toArray(),
+      db.collection("listings").countDocuments(query),
     ]);
+
     res.json({
       items,
       total: totalCount,
-      page:pageNum,
-      totalPages:Math.ceil(totalCount/limitNum)
-    })
-
+      page: pageNum,
+      totalPages: Math.ceil(totalCount / limitNum),
+    });
   } catch (err) {
     console.error("Error fetching listings:", err);
     res.status(500).json({ error: "Failed to fetch listings" });
   }
-})
+});
 
-//3. get single listing by id
-app.get("/api/listings/:id",async(req,res)=>{
-  try{
-    const{id}=req.params;
-    const filter=ObjectId.isValid(id)?{_id:new ObjectId(id)}:{_id:id};
-    const listing=await db.collection("listings").findOne(filter);
-    if(!listing){
-      return res.status(404).json({error:"Listing not found"});
+// 3. Get single listing by id
+app.get("/api/listings/:id", async (req, res) => {
+  try {
+    const { id } = req.params;
+    const filter = ObjectId.isValid(id) ? { _id: new ObjectId(id) } : { _id: id };
+    const listing = await db.collection("listings").findOne(filter);
+    if (!listing) {
+      return res.status(404).json({ error: "Listing not found" });
     }
     res.json(listing);
-  }catch(err){
-    res.status(500).json({error:"Failed to fetch listing"});
+  } catch (err) {
+    res.status(500).json({ error: "Failed to fetch listing" });
   }
 });
 
-//4. create new listing (seller)
+// 4. Create new listing (seller/admin only)
+app.post("/api/listings", async (req, res) => {
+  try {
+    const body = req.body;
+    const userRole = body.sellerRole || body.userRole || "user";
 
-app.post("/api/listings", async(req,res)=>{
-  try{
-    const body=req.body;
-    const newListing={
-      title:body.title,
-      description:body.description,
-      price:Number(body.price),
-      category:body.category,
-      condition:body.condition||"Used",
-      location:body.location,
-      images:body.images||[],
-      sellerId:body.sellerId,
-      sellerName:body.sellerName,
-      status:"active",
-      createdAt:new Date(),
-
+    if (userRole !== "seller" && userRole !== "admin") {
+      return res.status(403).json({
+        error: "Only approved sellers can post listings.",
+      });
     }
 
-    const result=await db.collection("listings").insertOne(newListing);
-    res.status(201).json({_id:result.insertedId,...newListing});
-  }catch (err) {
-  console.error("POST /api/listings error:", err);
-  res.status(500).json({ error: err.message || "Failed to create listing" });
-}
-})
+    const newListing = {
+      title: body.title,
+      description: body.description,
+      price: Number(body.price),
+      category: body.category,
+      condition: body.condition || "Used",
+      location: body.location,
+      images: body.images || [],
+      sellerId: body.sellerId,
+      sellerName: body.sellerName,
+      status: "active",
+      createdAt: new Date(),
+    };
 
-//5.. get listings by seller id
-app.get("/api/seller/listings/:sellerId",async(req,res)=>{
-  try{
-    const{sellerId}=req.params;
-    const items=await db.collection("listings").find({sellerId,status:{$ne:"deleted"}}).sort({createdAt:-1}).toArray();
-    res.json(items);
-  }catch(err){
-    console.error("GET /api/seller/listings error:",err);
-    res.status(500).json({error:"Failed to fetch seller listings"});
+    const result = await db.collection("listings").insertOne(newListing);
+    res.status(201).json({ _id: result.insertedId, ...newListing });
+  } catch (err) {
+    console.error("POST /api/listings error:", err);
+    res.status(500).json({ error: err.message || "Failed to create listing" });
   }
-})
+});
 
-//6, update listing staus
-app.patch("/api/listings/:id",async(req,res)=>{
-  try{
-    const{id}=req.params;
-    const filter=ObjectId.isValid(id)?{_id:new ObjectId(id)}:{_id:id};
-    const updateFields={};
+// 5. Get listings by seller id
+app.get("/api/seller/listings/:sellerId", async (req, res) => {
+  try {
+    const { sellerId } = req.params;
+    const items = await db
+      .collection("listings")
+      .find({ sellerId, status: { $ne: "deleted" } })
+      .sort({ createdAt: -1 })
+      .toArray();
+    res.json(items);
+  } catch (err) {
+    console.error("GET /api/seller/listings error:", err);
+    res.status(500).json({ error: "Failed to fetch seller listings" });
+  }
+});
+
+// 6. Update listing status/details (owner seller or admin only)
+app.patch("/api/listings/:id", async (req, res) => {
+  try {
+    const { id } = req.params;
+    const filter = ObjectId.isValid(id) ? { _id: new ObjectId(id) } : { _id: id };
+
+    const userRole = req.body.userRole || req.body.sellerRole;
+    if (userRole && userRole !== "seller" && userRole !== "admin") {
+      return res.status(403).json({
+        error: "Only approved sellers can edit listings.",
+      });
+    }
+
+    const existingListing = await db.collection("listings").findOne(filter);
+    if (!existingListing) {
+      return res.status(404).json({ error: "Listing not found" });
+    }
+
+    if (
+      userRole !== "admin" &&
+      req.body.sellerId &&
+      existingListing.sellerId !== req.body.sellerId
+    ) {
+      return res.status(403).json({
+        error: "You can only edit your own listings.",
+      });
+    }
+
+    const updateFields = {};
     if (req.body.status) updateFields.status = req.body.status;
     if (req.body.title) updateFields.title = req.body.title;
     if (req.body.price !== undefined) updateFields.price = Number(req.body.price);
@@ -162,10 +199,11 @@ app.patch("/api/listings/:id",async(req,res)=>{
     if (req.body.condition) updateFields.condition = req.body.condition;
     if (req.body.location) updateFields.location = req.body.location;
 
+    const result = await db
+      .collection("listings")
+      .updateOne(filter, { $set: updateFields });
 
-    const result=await db.collection("listings").updateOne(filter, {$set: updateFields});
-
-if (result.matchedCount === 0) {
+    if (result.matchedCount === 0) {
       return res.status(404).json({ error: "Listing not found" });
     }
 
@@ -173,9 +211,8 @@ if (result.matchedCount === 0) {
   } catch (err) {
     console.error("PATCH /api/listings error:", err);
     res.status(500).json({ error: "Failed to update listing" });
-
   }
-})
+});
 
 // 7. Delete Listing (Permanent delete)
 app.delete("/api/listings/:id", async (req, res) => {
@@ -195,13 +232,32 @@ app.delete("/api/listings/:id", async (req, res) => {
   }
 });
 
-//8.create new order(buyer)
+// 8. Create new order (buyer only - sellers cannot buy anything)
 app.post("/api/orders", async (req, res) => {
-  try{
-    const body=req.body;
-    if(!body.listingId||!body.buyerId||!body.shippingAddress){
-      return res.status(400).json({error:"Missing required fields"});
+  try {
+    const body = req.body;
+    if (!body.listingId || !body.buyerId || !body.shippingAddress) {
+      return res.status(400).json({ error: "Missing required fields" });
+    }
 
+    // Seller accounts cannot buy any item
+    if (body.buyerRole === "seller") {
+      return res.status(403).json({
+        error: "Seller accounts are not allowed to purchase products.",
+      });
+    }
+
+    // Extra safety: nobody can buy their own listing
+    if (ObjectId.isValid(body.listingId)) {
+      const listing = await db
+        .collection("listings")
+        .findOne({ _id: new ObjectId(body.listingId) });
+
+      if (listing && listing.sellerId === body.buyerId) {
+        return res.status(403).json({
+          error: "You cannot buy your own listing.",
+        });
+      }
     }
 
     const newOrder = {
@@ -219,7 +275,8 @@ app.post("/api/orders", async (req, res) => {
       status: "pending", // pending | confirmed | delivered | cancelled
       createdAt: new Date(),
     };
-   const result = await db.collection("orders").insertOne(newOrder);
+
+    const result = await db.collection("orders").insertOne(newOrder);
     res.status(201).json({ _id: result.insertedId, ...newOrder });
   } catch (err) {
     console.error("POST /api/orders error:", err);
@@ -243,15 +300,73 @@ app.get("/api/orders/buyer/:buyerId", async (req, res) => {
   }
 });
 
+
+
+// 9b. Get Orders by Seller ID (Received Orders)
+app.get("/api/orders/seller/:sellerId", async (req, res) => {
+  try {
+    const { sellerId } = req.params;
+    const orders = await db
+      .collection("orders")
+      .find({ sellerId })
+      .sort({ createdAt: -1 })
+      .toArray();
+    res.json(orders);
+  } catch (err) {
+    console.error("GET /api/orders/seller error:", err);
+    res.status(500).json({ error: "Failed to fetch seller orders" });
+  }
+});
+
+// 9c. Update Order Status (Seller only: pending | confirmed | delivered | cancelled)
+app.patch("/api/orders/:id", async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { status, sellerId } = req.body;
+    const allowedStatuses = ["pending", "confirmed", "delivered", "cancelled"];
+
+    if (!allowedStatuses.includes(status)) {
+      return res.status(400).json({ error: "Invalid order status." });
+    }
+
+    const filter = ObjectId.isValid(id) ? { _id: new ObjectId(id) } : { _id: id };
+    const existingOrder = await db.collection("orders").findOne(filter);
+
+    if (!existingOrder) {
+      return res.status(404).json({ error: "Order not found." });
+    }
+
+    if (sellerId && existingOrder.sellerId !== sellerId) {
+      return res.status(403).json({
+        error: "You can only update orders for your own listings.",
+      });
+    }
+
+    await db.collection("orders").updateOne(filter, { $set: { status } });
+    res.json({ success: true, status });
+  } catch (err) {
+    console.error("PATCH /api/orders error:", err);
+    res.status(500).json({ error: "Failed to update order status" });
+  }
+});
+
+
+
+
 // 10. Toggle Wishlist (Add if not saved, Remove if already saved)
 app.post("/api/wishlist/toggle", async (req, res) => {
   try {
-    const { userId, listingId, title, price, image, location, condition } = req.body;
+    const { userId, listingId, title, price, image, location, condition } =
+      req.body;
     if (!userId || !listingId) {
-      return res.status(400).json({ error: "userId and listingId are required" });
+      return res
+        .status(400)
+        .json({ error: "userId and listingId are required" });
     }
 
-    const existing = await db.collection("wishlists").findOne({ userId, listingId });
+    const existing = await db
+      .collection("wishlists")
+      .findOne({ userId, listingId });
 
     if (existing) {
       await db.collection("wishlists").deleteOne({ _id: existing._id });
@@ -270,7 +385,9 @@ app.post("/api/wishlist/toggle", async (req, res) => {
     };
 
     await db.collection("wishlists").insertOne(newItem);
-    res.status(201).json({ saved: true, message: "Saved to wishlist", item: newItem });
+    res
+      .status(201)
+      .json({ saved: true, message: "Saved to wishlist", item: newItem });
   } catch (err) {
     console.error("POST /api/wishlist/toggle error:", err);
     res.status(500).json({ error: "Failed to update wishlist" });
@@ -297,14 +414,15 @@ app.get("/api/wishlist/:userId", async (req, res) => {
 app.get("/api/wishlist/:userId/:listingId", async (req, res) => {
   try {
     const { userId, listingId } = req.params;
-    const existing = await db.collection("wishlists").findOne({ userId, listingId });
+    const existing = await db
+      .collection("wishlists")
+      .findOne({ userId, listingId });
     res.json({ saved: !!existing });
   } catch (err) {
     console.error("GET /api/wishlist/check error:", err);
     res.status(500).json({ error: "Failed to check wishlist" });
   }
 });
-
 
 async function start() {
   await connectDB();
