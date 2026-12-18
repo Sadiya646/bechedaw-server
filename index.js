@@ -694,6 +694,100 @@ app.get("/api/admin/seller-applications", async (req, res) => {
   }
 });
 
+// 21. Admin: Approve or Reject Seller Application
+app.patch("/api/admin/seller-applications/:id", async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { status, userRole } = req.body;
+
+    if (userRole && userRole !== "admin") {
+      return res.status(403).json({ error: "Admin access required." });
+    }
+
+    if (!["approved", "rejected"].includes(status)) {
+      return res.status(400).json({ error: "Invalid status." });
+    }
+
+    const filter = ObjectId.isValid(id) ? { _id: new ObjectId(id) } : { _id: id };
+    const application = await db.collection("sellerApplications").findOne(filter);
+
+    if (!application) {
+      return res.status(404).json({ error: "Application not found." });
+    }
+
+    await db
+      .collection("sellerApplications")
+      .updateOne(filter, { $set: { status, reviewedAt: new Date() } });
+
+    const userFilter = ObjectId.isValid(application.userId)
+      ? { _id: new ObjectId(application.userId) }
+      : { id: application.userId };
+
+    if (status === "approved") {
+      await db.collection("user").updateOne(userFilter, {
+        $set: {
+          role: "seller",
+          sellerStatus: "approved",
+          shopName: application.shopName,
+          phone: application.phone,
+          address: application.address,
+          bio: application.bio || "",
+        },
+      });
+    } else {
+      await db.collection("user").updateOne(userFilter, {
+        $set: { sellerStatus: "rejected" },
+      });
+    }
+
+    res.json({ success: true, status });
+  } catch (err) {
+    console.error("PATCH /api/admin/seller-applications error:", err);
+    res.status(500).json({ error: "Failed to update application." });
+  }
+});
+
+// 22. Admin: Get all Users
+app.get("/api/admin/users", async (req, res) => {
+  try {
+    const users = await db
+      .collection("user")
+      .find({})
+      .sort({ createdAt: -1 })
+      .toArray();
+    res.json(users);
+  } catch (err) {
+    console.error("GET /api/admin/users error:", err);
+    res.status(500).json({ error: "Failed to load users." });
+  }
+});
+
+// 23. Admin: Update User Role (user | seller)
+app.patch("/api/admin/users/:userId/role", async (req, res) => {
+  try {
+    const { userId } = req.params;
+    const { role, adminRole } = req.body;
+
+    if (adminRole && adminRole !== "admin") {
+      return res.status(403).json({ error: "Admin access required." });
+    }
+
+    if (!["user", "seller", "admin"].includes(role)) {
+      return res.status(400).json({ error: "Invalid role." });
+    }
+
+    const userFilter = ObjectId.isValid(userId)
+      ? { _id: new ObjectId(userId) }
+      : { id: userId };
+
+    await db.collection("user").updateOne(userFilter, { $set: { role } });
+    res.json({ success: true, role });
+  } catch (err) {
+    console.error("PATCH /api/admin/users/:userId/role error:", err);
+    res.status(500).json({ error: "Failed to update user role." });
+  }
+});
+
 
 async function start() {
   await connectDB();
