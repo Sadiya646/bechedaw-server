@@ -177,6 +177,56 @@ if (result.matchedCount === 0) {
   }
 })
 
+// 7. Delete Listing (Permanent delete)
+app.delete("/api/listings/:id", async (req, res) => {
+  try {
+    const { id } = req.params;
+    const filter = ObjectId.isValid(id) ? { _id: new ObjectId(id) } : { _id: id };
+
+    const result = await db.collection("listings").deleteOne(filter);
+    if (result.deletedCount === 0) {
+      return res.status(404).json({ error: "Listing not found" });
+    }
+
+    res.json({ success: true, message: "Listing deleted" });
+  } catch (err) {
+    console.error("DELETE /api/listings error:", err);
+    res.status(500).json({ error: "Failed to delete listing" });
+  }
+});
+
+//8.create new order(buyer)
+app.post("/api/orders", async (req, res) => {
+  try{
+    const body=req.body;
+    if(!body.listingId||!body.buyerId||!body.shippingAddress){
+      return res.status(400).json({error:"Missing required fields"});
+
+    }
+
+    const newOrder = {
+      listingId: body.listingId,
+      listingTitle: body.listingTitle,
+      listingImage: body.listingImage || "",
+      price: Number(body.price),
+      sellerId: body.sellerId,
+      sellerName: body.sellerName || "Seller",
+      buyerId: body.buyerId,
+      buyerName: body.buyerName || "Buyer",
+      buyerPhone: body.buyerPhone,
+      shippingAddress: body.shippingAddress,
+      paymentMethod: body.paymentMethod || "Cash on Delivery",
+      status: "pending", // pending | confirmed | delivered | cancelled
+      createdAt: new Date(),
+    };
+   const result = await db.collection("orders").insertOne(newOrder);
+    res.status(201).json({ _id: result.insertedId, ...newOrder });
+  } catch (err) {
+    console.error("POST /api/orders error:", err);
+    res.status(500).json({ error: "Failed to place order" });
+  }
+});
+
 
 
 
