@@ -653,6 +653,31 @@ app.patch("/api/user/profile/:userId", async (req, res) => {
   }
 });
 
+// 19. Admin: Get Dashboard Stats
+app.get("/api/admin/stats", async (req, res) => {
+  try {
+    const [totalUsers, totalSellers, totalListings, totalOrders, pendingApps] =
+      await Promise.all([
+        db.collection("user").countDocuments({}),
+        db.collection("user").countDocuments({ role: "seller" }),
+        db.collection("listings").countDocuments({}),
+        db.collection("orders").countDocuments({}),
+        db.collection("sellerApplications").countDocuments({ status: "pending" }),
+      ]);
+
+    res.json({
+      totalUsers,
+      totalSellers,
+      totalListings,
+      totalOrders,
+      pendingApps,
+    });
+  } catch (err) {
+    console.error("GET /api/admin/stats error:", err);
+    res.status(500).json({ error: "Failed to load admin stats." });
+  }
+});
+
 
 async function start() {
   await connectDB();
