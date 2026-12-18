@@ -605,6 +605,54 @@ app.patch("/api/seller/profile/:userId", async (req, res) => {
 });
 
 
+// 17. Get User (Buyer) Profile by userId
+app.get("/api/user/profile/:userId", async (req, res) => {
+  try {
+    const { userId } = req.params;
+    const userFilter = ObjectId.isValid(userId)
+      ? { _id: new ObjectId(userId) }
+      : { id: userId };
+
+    const user = await db.collection("user").findOne(userFilter);
+    res.json({
+      name: user?.name || "",
+      email: user?.email || "",
+      phone: user?.phone || "",
+      address: user?.address || "",
+    });
+  } catch (err) {
+    console.error("GET /api/user/profile error:", err);
+    res.status(500).json({ error: "Failed to load profile." });
+  }
+});
+
+// 18. Update User (Buyer) Profile
+app.patch("/api/user/profile/:userId", async (req, res) => {
+  try {
+    const { userId } = req.params;
+    const { name, phone, address } = req.body;
+
+    const updateData = { updatedAt: new Date() };
+    if (name !== undefined) updateData.name = name.trim();
+    if (phone !== undefined) updateData.phone = phone.trim();
+    if (address !== undefined) updateData.address = address.trim();
+
+    const userFilter = ObjectId.isValid(userId)
+      ? { _id: new ObjectId(userId) }
+      : { id: userId };
+
+    await db.collection("user").updateOne(userFilter, { $set: updateData });
+    res.json({
+      success: true,
+      message: "Profile updated successfully!",
+      profile: updateData,
+    });
+  } catch (err) {
+    console.error("PATCH /api/user/profile error:", err);
+    res.status(500).json({ error: "Failed to update profile." });
+  }
+});
+
 
 async function start() {
   await connectDB();
