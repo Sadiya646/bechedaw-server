@@ -497,6 +497,34 @@ app.get("/api/seller/status/:userId", async (req, res) => {
   }
 });
 
+// 15. Get Seller Profile by userId
+app.get("/api/seller/profile/:userId", async (req, res) => {
+  try {
+    const { userId } = req.params;
+    const userFilter = ObjectId.isValid(userId)
+      ? { _id: new ObjectId(userId) }
+      : { id: userId };
+
+    const user = await db.collection("user").findOne(userFilter);
+    const application = await db
+      .collection("sellerApplications")
+      .findOne({ userId }, { sort: { createdAt: -1 } });
+
+    res.json({
+      name: user?.name || application?.userName || "",
+      email: user?.email || application?.userEmail || "",
+      shopName: user?.shopName || application?.shopName || "",
+      phone: user?.phone || application?.phone || "",
+      address: user?.address || application?.address || "",
+      bio: user?.bio || application?.bio || "",
+    });
+  } catch (err) {
+    console.error("GET /api/seller/profile error:", err);
+    res.status(500).json({ error: "Failed to load seller profile." });
+  }
+});
+
+
 
 
 async function start() {
