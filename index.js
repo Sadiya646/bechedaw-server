@@ -243,6 +243,39 @@ app.get("/api/orders/buyer/:buyerId", async (req, res) => {
   }
 });
 
+// 10. Toggle Wishlist (Add if not saved, Remove if already saved)
+app.post("/api/wishlist/toggle", async (req, res) => {
+  try {
+    const { userId, listingId, title, price, image, location, condition } = req.body;
+    if (!userId || !listingId) {
+      return res.status(400).json({ error: "userId and listingId are required" });
+    }
+
+    const existing = await db.collection("wishlists").findOne({ userId, listingId });
+
+    if (existing) {
+      await db.collection("wishlists").deleteOne({ _id: existing._id });
+      return res.json({ saved: false, message: "Removed from wishlist" });
+    }
+
+    const newItem = {
+      userId,
+      listingId,
+      title: title || "Untitled Product",
+      price: Number(price || 0),
+      image: image || "",
+      location: location || "",
+      condition: condition || "",
+      createdAt: new Date(),
+    };
+
+    await db.collection("wishlists").insertOne(newItem);
+    res.status(201).json({ saved: true, message: "Saved to wishlist", item: newItem });
+  } catch (err) {
+    console.error("POST /api/wishlist/toggle error:", err);
+    res.status(500).json({ error: "Failed to update wishlist" });
+  }
+});
 
 
 async function start() {
