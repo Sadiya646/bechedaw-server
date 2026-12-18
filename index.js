@@ -149,6 +149,33 @@ app.get("/api/seller/listings/:sellerId",async(req,res)=>{
   }
 })
 
+//6, update listing staus
+app.patch("/api/listings/:id",async(req,res)=>{
+  try{
+    const{id}=req.params;
+    const filter=ObjectId.isValid(id)?{_id:new ObjectId(id)}:{_id:id};
+    const updateFields={};
+    if (req.body.status) updateFields.status = req.body.status;
+    if (req.body.title) updateFields.title = req.body.title;
+    if (req.body.price !== undefined) updateFields.price = Number(req.body.price);
+    if (req.body.description) updateFields.description = req.body.description;
+    if (req.body.condition) updateFields.condition = req.body.condition;
+    if (req.body.location) updateFields.location = req.body.location;
+
+
+    const result=await db.collection("listings").updateOne(filter, {$set: updateFields});
+
+if (result.matchedCount === 0) {
+      return res.status(404).json({ error: "Listing not found" });
+    }
+
+    res.json({ success: true, ...updateFields });
+  } catch (err) {
+    console.error("PATCH /api/listings error:", err);
+    res.status(500).json({ error: "Failed to update listing" });
+
+  }
+})
 
 
 
