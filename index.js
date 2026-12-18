@@ -424,6 +424,63 @@ app.get("/api/wishlist/:userId/:listingId", async (req, res) => {
   }
 });
 
+
+// 13. Apply to become a seller
+app.post("/api/seller/apply", async (req, res) => {
+  try {
+    const { userId, userName, userEmail, shopName, phone, address, nid, bio } =
+      req.body;
+
+    if (!userId || !shopName || !phone || !address) {
+      return res.status(400).json({
+        error: "Shop name, phone, and address are required.",
+      });
+    }
+
+    const existing = await db.collection("sellerApplications").findOne({ userId });
+    if (existing && existing.status === "pending") {
+      return res.status(409).json({
+        error: "You already have a pending seller application.",
+      });
+    }
+
+    const application = {
+      userId,
+      userName: userName || "User",
+      userEmail: userEmail || "",
+      shopName: shopName.trim(),
+      phone: phone.trim(),
+      address: address.trim(),
+      nid: nid?.trim() || "",
+      bio: bio?.trim() || "",
+      status: "pending", // pending | approved | rejected
+      createdAt: new Date(),
+    };
+
+    await db.collection("sellerApplications").insertOne(application);
+
+    // Also update user's sellerStatus in BetterAuth 'user' collection
+    const userFilter = ObjectId.isValid(userId)
+      ? { _id: new ObjectId(userId) }
+      : { id: userId };
+    await db
+      .collection("user")
+      .updateOne(userFilter, { $set: { sellerStatus: "pending" } });
+
+    res.status(201).json({
+      success: true,
+      message: "Application submitted! Waiting for admin approval.",
+      application,
+    });
+  } catch (err) {
+    console.error("POST /api/seller/apply error:", err);
+    res.status(500).json({ error: "Failed to submit seller application." });
+  }
+});
+
+
+
+
 async function start() {
   await connectDB();
   app.listen(PORT, () => {
