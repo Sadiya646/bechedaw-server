@@ -524,6 +524,52 @@ app.get("/api/seller/profile/:userId", async (req, res) => {
   }
 });
 
+// 16. Update Seller Profile
+app.patch("/api/seller/profile/:userId", async (req, res) => {
+  try {
+    const { userId } = req.params;
+    const { name, shopName, phone, address, bio, userRole } = req.body;
+
+    if (userRole && userRole !== "seller" && userRole !== "admin") {
+      return res.status(403).json({
+        error: "Only sellers can update seller profile settings.",
+      });
+    }
+
+    const updateData = {
+      updatedAt: new Date(),
+    };
+    if (name !== undefined) updateData.name = name.trim();
+    if (shopName !== undefined) updateData.shopName = shopName.trim();
+    if (phone !== undefined) updateData.phone = phone.trim();
+    if (address !== undefined) updateData.address = address.trim();
+    if (bio !== undefined) updateData.bio = bio.trim();
+
+    const userFilter = ObjectId.isValid(userId)
+      ? { _id: new ObjectId(userId) }
+      : { id: userId };
+
+    await db.collection("user").updateOne(userFilter, { $set: updateData });
+
+    // Also keep latest sellerApplication in sync if it exists
+    await db.collection("sellerApplications").updateOne(
+      { userId },
+      {
+        $set: {
+          shopName: updateData.shopName,
+          phone: updateData.phone,
+          address: updateData.address,
+          bio: updateData.bio,
+        },
+      }
+    );
+
+    res.json({ success: true, message: "Profile updated successfully!", profile: updateData });
+  } catch (err) {
+    console.error("PATCH /api/seller/profile error:", err);
+    res.status(500).json({ error: "Failed to update seller profile." });
+  }
+});
 
 
 
