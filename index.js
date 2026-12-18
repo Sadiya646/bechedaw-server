@@ -478,6 +478,24 @@ app.post("/api/seller/apply", async (req, res) => {
   }
 });
 
+// 14. Get seller application status by userId
+app.get("/api/seller/status/:userId", async (req, res) => {
+  try {
+    const { userId } = req.params;
+    const application = await db
+      .collection("sellerApplications")
+      .findOne({ userId }, { sort: { createdAt: -1 } });
+
+    if (!application) {
+      return res.json({ status: "none", application: null });
+    }
+
+    res.json({ status: application.status, application });
+  } catch (err) {
+    console.error("GET /api/seller/status error:", err);
+    res.status(500).json({ error: "Failed to check seller status." });
+  }
+});
 
 
 
