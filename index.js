@@ -351,6 +351,39 @@ app.patch("/api/orders/:id", async (req, res) => {
 });
 
 
+// 9d. Cancel Order (Buyer only - only allowed if status is pending)
+app.patch("/api/orders/:id/cancel", async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { buyerId } = req.body;
+
+    const filter = ObjectId.isValid(id) ? { _id: new ObjectId(id) } : { _id: id };
+    const order = await db.collection("orders").findOne(filter);
+
+    if (!order) {
+      return res.status(404).json({ error: "Order not found." });
+    }
+
+    if (order.buyerId !== buyerId) {
+      return res.status(403).json({ error: "You can only cancel your own orders." });
+    }
+
+    if (order.status !== "pending") {
+      return res.status(400).json({
+        error: "Only pending orders can be cancelled.",
+      });
+    }
+
+    await db
+      .collection("orders")
+      .updateOne(filter, { $set: { status: "cancelled" } });
+
+    res.json({ success: true, status: "cancelled" });
+  } catch (err) {
+    console.error("PATCH /api/orders/:id/cancel error:", err);
+    res.status(500).json({ error: "Failed to cancel order." });
+  }
+});
 
 
 // 10. Toggle Wishlist (Add if not saved, Remove if already saved)
