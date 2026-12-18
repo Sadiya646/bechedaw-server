@@ -789,6 +789,51 @@ app.patch("/api/admin/users/:userId/role", async (req, res) => {
 });
 
 
+// 24. Admin: Block or Unblock a User/Seller
+app.patch("/api/admin/users/:userId/block", async (req, res) => {
+  try {
+    const { userId } = req.params;
+    const { isBlocked, adminRole } = req.body;
+
+    if (adminRole && adminRole !== "admin") {
+      return res.status(403).json({ error: "Admin access required." });
+    }
+
+    const userFilter = ObjectId.isValid(userId)
+      ? { _id: new ObjectId(userId) }
+      : { id: userId };
+
+    const targetUser = await db.collection("user").findOne(userFilter);
+    if (!targetUser) {
+      return res.status(404).json({ error: "User not found." });
+    }
+
+    if (targetUser.role === "admin") {
+      return res.status(400).json({ error: "Cannot block an admin account." });
+    }
+
+    await db.collection("user").updateOne(userFilter, {
+      $set: {
+        isBlocked: Boolean(isBlocked),
+        updatedAt: new Date(),
+      },
+    });
+
+    res.json({
+      success: true,
+      isBlocked: Boolean(isBlocked),
+      message: isBlocked
+        ? "User has been blocked."
+        : "User has been unblocked.",
+    });
+  } catch (err) {
+    console.error("PATCH /api/admin/users/:userId/block error:", err);
+    res.status(500).json({ error: "Failed to update block status." });
+  }
+});
+
+
+
 async function start() {
   await connectDB();
   app.listen(PORT, () => {
