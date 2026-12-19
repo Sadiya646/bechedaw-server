@@ -25,6 +25,17 @@ app.all("/api/auth/*splat", toNodeHandler(auth));
 
 app.use(express.json());
 
+// Helper: Check if a user is blocked by admin
+async function isUserBlocked(userId) {
+  if (!userId) return false;
+  const userFilter = ObjectId.isValid(userId)
+    ? { _id: new ObjectId(userId) }
+    : { id: userId };
+
+  const user = await db.collection("user").findOne(userFilter);
+  return Boolean(user?.isBlocked);
+}
+
 app.get("/", (_req, res) => {
   res.json({ status: "ok", message: "Bechedaw API running" });
 });
@@ -619,6 +630,7 @@ app.get("/api/user/profile/:userId", async (req, res) => {
       email: user?.email || "",
       phone: user?.phone || "",
       address: user?.address || "",
+      image:user?.image || "",
     });
   } catch (err) {
     console.error("GET /api/user/profile error:", err);
@@ -626,22 +638,30 @@ app.get("/api/user/profile/:userId", async (req, res) => {
   }
 });
 
-// 18. Update User (Buyer) Profile
+// 18. Update User (Buyer/Admin) Profile
 app.patch("/api/user/profile/:userId", async (req, res) => {
   try {
     const { userId } = req.params;
-    const { name, phone, address } = req.body;
+    const { name, phone, address, image } = req.body;
 
     const updateData = { updatedAt: new Date() };
-    if (name !== undefined) updateData.name = name.trim();
-    if (phone !== undefined) updateData.phone = phone.trim();
-    if (address !== undefined) updateData.address = address.trim();
+    if (typeof name === "string") updateData.name = name.trim();
+    if (typeof phone === "string") updateData.phone = phone.trim();
+    if (typeof address === "string") updateData.address = address.trim();
+    if (typeof image === "string") updateData.image = image.trim();
 
     const userFilter = ObjectId.isValid(userId)
       ? { _id: new ObjectId(userId) }
       : { id: userId };
 
-    await db.collection("user").updateOne(userFilter, { $set: updateData });
+    const result = await db
+      .collection("user")
+      .updateOne(userFilter, { $set: updateData });
+
+    if (result.matchedCount === 0) {
+      return res.status(404).json({ error: "User not found." });
+    }
+
     res.json({
       success: true,
       message: "Profile updated successfully!",
