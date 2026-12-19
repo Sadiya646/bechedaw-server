@@ -151,6 +151,12 @@ app.post("/api/listings", async (req, res) => {
     const body = req.body;
     const userRole = body.sellerRole || body.userRole || "user";
 
+    if (await isUserBlocked(body.sellerId)) {
+      return res.status(403).json({
+        error: "Your account has been blocked by admin.",
+      });
+    }
+
     if (userRole !== "seller" && userRole !== "admin") {
       return res.status(403).json({
         error: "Only approved sellers can post listings.",
@@ -178,7 +184,6 @@ app.post("/api/listings", async (req, res) => {
     res.status(500).json({ error: err.message || "Failed to create listing" });
   }
 });
-
 // 5. Get listings by seller id
 app.get("/api/seller/listings/:sellerId", async (req, res) => {
   try {
@@ -263,13 +268,18 @@ app.delete("/api/listings/:id", async (req, res) => {
     res.status(500).json({ error: "Failed to delete listing" });
   }
 });
-
 // 8. Create new order (buyer only - sellers cannot buy anything)
 app.post("/api/orders", async (req, res) => {
   try {
     const body = req.body;
     if (!body.listingId || !body.buyerId || !body.shippingAddress) {
       return res.status(400).json({ error: "Missing required fields" });
+    }
+
+    if (await isUserBlocked(body.buyerId)) {
+      return res.status(403).json({
+        error: "Your account has been blocked by admin.",
+      });
     }
 
     // Seller accounts cannot buy any item
@@ -870,6 +880,55 @@ app.patch("/api/admin/users/:userId/block", async (req, res) => {
   } catch (err) {
     console.error("PATCH /api/admin/users/:userId/block error:", err);
     res.status(500).json({ error: "Failed to update block status." });
+  }
+});
+
+
+// 25. Admin: Get all Orders
+app.get("/api/admin/orders", async (_req, res) => {
+  try {
+    const orders = await db
+      .collection("orders")
+      .find({})
+      .sort({ createdAt: -1 })
+      .toArray();
+    res.json(orders);
+  } catch (err) {
+    console.error("GET /api/admin/orders error:", err);
+    res.status(500).json({ error: "Failed to load orders." });
+  }
+});
+
+// 26. Admin: Update or Cancel any Order
+app.patch("/api/admin/orders/:id/status", async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { status, adminRole } = req.body;
+    const allowedStatuses = ["pending", "confirmed", "delivered", "cancelled"];
+
+    if (adminRole && adminRole !== "admin") {
+      return res.status(403).json({ error: "Admin access required." });
+    }
+
+    if (!allowedStatuses.includes(status)) {
+      return res.status(400).json({ error: "Invalid order status." });
+    }
+
+    const filter = ObjectId.isValid(id) ? { _id: new ObjectId(id) } : { _id: id };
+    const existingOrder = await db.collection("orders").findOne(filter);
+
+    if (!existingOrder) {
+      return res.status(404).json({ error: "Order not found." });
+    }
+
+    await db
+      .collection("orders")
+      .updateOne(filter, { $set: { status, updatedAt: new Date() } });
+
+    res.json({ success: true, status });
+  } catch (err) {
+    console.error("PATCH /api/admin/orders/:id/status error:", err);
+    res.status(500).json({ error: "Failed to update order status." });
   }
 });
 
