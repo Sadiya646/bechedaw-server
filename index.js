@@ -20,6 +20,27 @@ app.use(
   })
 );
 
+
+// Block login if user account is marked isBlocked: true
+app.post("/api/auth/sign-in/email", express.json(), async (req, res, next) => {
+  try {
+    const email = req.body?.email?.trim()?.toLowerCase();
+    if (email) {
+      const user = await db.collection("user").findOne({ email });
+      if (user?.isBlocked) {
+        return res.status(403).json({
+          message: "Your account has been blocked by admin.",
+          error: "Your account has been blocked by admin.",
+        });
+      }
+    }
+    next();
+  } catch (err) {
+    console.error("Login block check error:", err);
+    next();
+  }
+});
+
 // BetterAuth handler (MUST be before express.json())
 app.all("/api/auth/*splat", toNodeHandler(auth));
 
