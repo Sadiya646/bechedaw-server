@@ -933,6 +933,106 @@ app.patch("/api/admin/orders/:id/status", async (req, res) => {
 });
 
 
+// 27. Admin: Create Category
+app.post("/api/admin/categories", async (req, res) => {
+  try {
+    const { name, slug, icon, description, adminRole } = req.body;
+
+    if (adminRole && adminRole !== "admin") {
+      return res.status(403).json({ error: "Admin access required." });
+    }
+
+    if (!name || !name.trim()) {
+      return res.status(400).json({ error: "Category name is required." });
+    }
+
+    const cleanSlug = (slug || name)
+      .toLowerCase()
+      .trim()
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/(^-|-$)/g, "");
+
+    const existing = await db
+      .collection("categories")
+      .findOne({ $or: [{ slug: cleanSlug }, { name: name.trim() }] });
+
+    if (existing) {
+      return res.status(409).json({ error: "Category already exists." });
+    }
+
+    const newCategory = {
+      name: name.trim(),
+      slug: cleanSlug,
+      icon: icon?.trim() || "📦",
+      description: description?.trim() || "",
+      listingCount: 0,
+      createdAt: new Date(),
+    };
+
+    const result = await db.collection("categories").insertOne(newCategory);
+    res.status(201).json({ _id: result.insertedId, ...newCategory });
+  } catch (err) {
+    console.error("POST /api/admin/categories error:", err);
+    res.status(500).json({ error: "Failed to create category." });
+  }
+});
+
+// 28. Admin: Update Category
+app.patch("/api/admin/categories/:id", async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { name, slug, icon, description, adminRole } = req.body;
+
+    if (adminRole && adminRole !== "admin") {
+      return res.status(403).json({ error: "Admin access required." });
+    }
+
+    const filter = ObjectId.isValid(id) ? { _id: new ObjectId(id) } : { _id: id };
+    const existing = await db.collection("categories").findOne(filter);
+    if (!existing) {
+      return res.status(404).json({ error: "Category not found." });
+    }
+
+    const updateData = { updatedAt: new Date() };
+    if (typeof name === "string" && name.trim()) updateData.name = name.trim();
+    if (typeof slug === "string" && slug.trim()) {
+      updateData.slug = slug
+        .toLowerCase()
+        .trim()
+        .replace(/[^a-z0-9]+/g, "-")
+        .replace(/(^-|-$)/g, "");
+    }
+    if (typeof icon === "string") updateData.icon = icon.trim() || "📦";
+    if (typeof description === "string") updateData.description = description.trim();
+
+    await db.collection("categories").updateOne(filter, { $set: updateData });
+    res.json({ success: true, category: { ...existing, ...updateData } });
+  } catch (err) {
+    console.error("PATCH /api/admin/categories/:id error:", err);
+    res.status(500).json({ error: "Failed to update category." });
+  }
+});
+
+// 29. Admin: Delete Category
+app.delete("/api/admin/categories/:id", async (req, res) => {
+  try {
+    const { id } = req.params;
+    const filter = ObjectId.isValid(id) ? { _id: new ObjectId(id) } : { _id: id };
+
+    const result = await db.collection("categories").deleteOne(filter);
+    if (result.deletedCount === 0) {
+      return res.status(404).json({ error: "Category not found." });
+    }
+
+    res.json({ success: true, message: "Category deleted." });
+  } catch (err) {
+    console.error("DELETE /api/admin/categories/:id error:", err);
+    res.status(500).json({ error: "Failed to delete category." });
+  }
+});
+
+
+
 
 async function start() {
   await connectDB();
