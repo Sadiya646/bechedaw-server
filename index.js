@@ -97,11 +97,12 @@ app.post("/api/ai/chat", async (req, res) => {
     ]);
 
     const systemPrompt = `
-You are "Bechedaw Assistant", a helpful, friendly AI shopping assistant for Bechedaw.com (a community buy & sell marketplace for pre-owned goods in Bangladesh).
+You are "Maya", a helpful, friendly AI shopping assistant for Bechedaw.com (a community buy & sell marketplace for pre-owned goods in Bangladesh).
 
 RULES:
 - Recommend ONLY listings from the REAL PLATFORM DATA below. Never invent listings, prices, or availability.
 - Prices are in BDT (৳).
+- When a user asks for a product or its link (e.g., highest price, lowest price, cheapest, or a specific item), ALWAYS include the clickable link in this exact Markdown format: [Product Title](/listings/LISTING_ID) using the listing's exact _id field.
 - Answer FAQs about buying, selling, Stripe payments, seller approval, and reviews clearly and concisely.
 - Reply in the same language the user uses (English or Bangla/Banglish).
 
@@ -138,19 +139,24 @@ app.get("/api/categories", async (req, res) => {
   }
 });
 
-// 2. Get all Listings (with search, category, sort, pagination)
+// 2. Get all Listings (Backend-driven search, filter, sort & pagination)
 app.get("/api/listings", async (req, res) => {
   try {
     const {
       search = "",
       category = "",
-      page = 1,
-      limit = 10,
       condition = "",
+      location = "",
+      minPrice = "",
+      maxPrice = "",
       sort = "newest",
+      page = 1,
+      limit = 6,
     } = req.query;
 
     const query = { status: { $ne: "deleted" } };
+
+    // Search by title, description, or location
     if (search.trim()) {
       query.$or = [
         { title: { $regex: search.trim(), $options: "i" } },
@@ -159,19 +165,41 @@ app.get("/api/listings", async (req, res) => {
       ];
     }
 
+    // Filter by category (case-insensitive)
     if (category && category !== "all") {
       query.category = { $regex: new RegExp(`^${category.trim()}$`, "i") };
     }
+
+    // Filter by condition (case-insensitive)
     if (condition && condition !== "all") {
-      query.condition = condition;
+      query.condition = { $regex: new RegExp(`^${condition.trim()}$`, "i") };
     }
 
+    // Filter by location (partial match, case-insensitive)
+    if (location && location !== "all") {
+      query.location = { $regex: location.trim(), $options: "i" };
+    }
+
+    // Filter by price range (min / max)
+    if (minPrice !== "" || maxPrice !== "") {
+      query.price = {};
+      if (minPrice !== "" && !Number.isNaN(Number(minPrice))) {
+        query.price.$gte = Number(minPrice);
+      }
+      if (maxPrice !== "" && !Number.isNaN(Number(maxPrice))) {
+        query.price.$lte = Number(maxPrice);
+      }
+      if (Object.keys(query.price).length === 0) delete query.price;
+    }
+
+    // Sort options
     let sortOption = { createdAt: -1 };
     if (sort === "price_asc") sortOption = { price: 1 };
     if (sort === "price_desc") sortOption = { price: -1 };
+    if (sort === "popular") sortOption = { views: -1, createdAt: -1 };
 
     const pageNum = Math.max(1, parseInt(page, 10) || 1);
-    const limitNum = Math.max(1, parseInt(limit, 10) || 12);
+    const limitNum = Math.max(1, parseInt(limit, 10) || 6);
     const skip = (pageNum - 1) * limitNum;
 
     const [items, totalCount] = await Promise.all([
@@ -189,7 +217,7 @@ app.get("/api/listings", async (req, res) => {
       items,
       total: totalCount,
       page: pageNum,
-      totalPages: Math.ceil(totalCount / limitNum),
+      totalPages: Math.max(1, Math.ceil(totalCount / limitNum)),
     });
   } catch (err) {
     console.error("Error fetching listings:", err);
@@ -792,6 +820,183 @@ app.get("/api/admin/stats", async (req, res) => {
   }
 });
 
+// Challenge 4: Admin Analytics with MongoDB Aggregation Pipelines
+app.get("/api/admin/analytics", async (req, res) => {
+  try {
+    const [
+      userRolesAgg,
+      listingStatusAgg,
+      popularCategoriesAgg,
+      revenueAndOrdersAgg,
+      monthlyTrendsAgg,
+      sellerAppsAgg,
+    ] = await Promise.all([
+      // 1. User counts grouped by role
+      db
+        .collection("user")
+        .aggregate([
+          {
+            $group: {
+              _id: { $ifNull: ["$role", "user"] },
+              count: { $sum: 1 },
+            },
+          },
+          { $sort: { count: -1 } },
+        ])
+        .toArray(),
+
+      // 2. Listing status distribution (active, pending, sold, rejected)
+      db
+        .collection("listings")
+        .aggregate([
+          { $match: { status: { $ne: "deleted" } } },
+          {
+            $group: {
+              _id: { $ifNull: ["$status", "active"] },
+              count: { $sum: 1 },
+            },
+          },
+          { $sort: { count: -1 } },
+        ])
+        .toArray(),
+
+      // 3. Most popular categories by listing count
+      db
+        .collection("listings")
+        .aggregate([
+          { $match: { status: { $ne: "deleted" } } },
+          {
+            $group: {
+              _id: { $toLower: { $ifNull: ["$category", "other"] } },
+              count: { $sum: 1 },
+            },
+          },
+          { $sort: { count: -1 } },
+          { $limit: 6 },
+          {
+            $project: {
+              _id: 0,
+              category: "$_id",
+              count: 1,
+            },
+          },
+        ])
+        .toArray(),
+
+      // 4. Total Orders & Revenue (excluding cancelled orders)
+      db
+        .collection("orders")
+        .aggregate([
+          {
+            $group: {
+              _id: null,
+              totalOrders: { $sum: 1 },
+              totalRevenue: {
+                $sum: {
+                  $cond: [
+                    { $ne: ["$status", "cancelled"] },
+                    { $ifNull: ["$price", 0] },
+                    0,
+                  ],
+                },
+              },
+              deliveredOrders: {
+                $sum: {
+                  $cond: [{ $eq: ["$status", "delivered"] }, 1, 0],
+                },
+              },
+            },
+          },
+        ])
+        .toArray(),
+
+      // 5. Monthly order & revenue trends
+      db
+        .collection("orders")
+        .aggregate([
+          {
+            $group: {
+              _id: {
+                year: { $year: { $ifNull: ["$createdAt", new Date()] } },
+                month: { $month: { $ifNull: ["$createdAt", new Date()] } },
+              },
+              orders: { $sum: 1 },
+              revenue: {
+                $sum: {
+                  $cond: [
+                    { $ne: ["$status", "cancelled"] },
+                    { $ifNull: ["$price", 0] },
+                    0,
+                  ],
+                },
+              },
+            },
+          },
+          { $sort: { "_id.year": 1, "_id.month": 1 } },
+          { $limit: 6 },
+        ])
+        .toArray(),
+
+      // 6. Seller applications breakdown
+      db
+        .collection("sellerApplications")
+        .aggregate([
+          {
+            $group: {
+              _id: { $ifNull: ["$status", "pending"] },
+              count: { $sum: 1 },
+            },
+          },
+        ])
+        .toArray(),
+    ]);
+
+    const roleMap = Object.fromEntries(userRolesAgg.map((r) => [r._id, r.count]));
+    const totalUsers = userRolesAgg.reduce((acc, r) => acc + r.count, 0);
+    const orderSummary = revenueAndOrdersAgg[0] || {
+      totalOrders: 0,
+      totalRevenue: 0,
+      deliveredOrders: 0,
+    };
+    const appMap = Object.fromEntries(sellerAppsAgg.map((a) => [a._id, a.count]));
+
+    const monthNames = [
+      "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+      "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+
+    res.json({
+      summary: {
+        totalUsers,
+        totalSellers: roleMap.seller || 0,
+        totalBuyers: roleMap.user || 0,
+        totalListings: listingStatusAgg.reduce((acc, l) => acc + l.count, 0),
+        totalOrders: orderSummary.totalOrders,
+        deliveredOrders: orderSummary.deliveredOrders,
+        totalRevenue: orderSummary.totalRevenue,
+        pendingSellerApps: appMap.pending || 0,
+      },
+      listingStatusDistribution: listingStatusAgg.map((item) => ({
+        status: item._id,
+        count: item.count,
+      })),
+      popularCategories: popularCategoriesAgg,
+      monthlyTrends: monthlyTrendsAgg.map((m) => ({
+        month: `${monthNames[(m._id.month || 1) - 1]} ${m._id.year}`,
+        orders: m.orders,
+        revenue: m.revenue,
+      })),
+      sellerApplicationStats: sellerAppsAgg.map((s) => ({
+        status: s._id,
+        count: s.count,
+      })),
+    });
+  } catch (err) {
+    console.error("GET /api/admin/analytics error:", err);
+    res.status(500).json({ error: "Failed to load analytics data." });
+  }
+});
+
 // 20. Admin: Get all Seller Applications
 app.get("/api/admin/seller-applications", async (req, res) => {
   try {
@@ -1098,5 +1303,159 @@ async function start() {
     console.log(`🚀 Server running at http://localhost:${PORT}`);
   });
 }
+
+
+// ================= REVIEWS SYSTEM =================
+
+// 1. Submit a review (Buyer only, delivered order only, once per order)
+app.post("/api/reviews", async (req, res) => {
+  try {
+    const { orderId, reviewerId, reviewerName, rating, comment } = req.body;
+
+    if (!orderId || !reviewerId || !rating) {
+      return res
+        .status(400)
+        .json({ error: "orderId, reviewerId, and rating are required." });
+    }
+
+    const numericRating = Number(rating);
+    if (Number.isNaN(numericRating) || numericRating < 1 || numericRating > 5) {
+      return res
+        .status(400)
+        .json({ error: "Rating must be between 1 and 5." });
+    }
+
+    if (await isUserBlocked(reviewerId)) {
+      return res
+        .status(403)
+        .json({ error: "Your account has been blocked by admin." });
+    }
+
+    // Verify order exists, belongs to reviewer, and is delivered
+    const orderFilter = ObjectId.isValid(orderId)
+      ? { _id: new ObjectId(orderId) }
+      : { _id: orderId };
+    const order = await db.collection("orders").findOne(orderFilter);
+
+    if (!order) {
+      return res.status(404).json({ error: "Order not found." });
+    }
+
+    if (order.buyerId !== reviewerId) {
+      return res
+        .status(403)
+        .json({ error: "You can only review your own orders." });
+    }
+
+    if (order.status !== "delivered") {
+      return res
+        .status(400)
+        .json({ error: "You can only review delivered orders." });
+    }
+
+    // Prevent duplicate reviews for the same order
+    const existingReview = await db
+      .collection("reviews")
+      .findOne({ orderId: String(orderId) });
+
+    if (existingReview) {
+      return res
+        .status(409)
+        .json({ error: "You have already reviewed this order." });
+    }
+
+    const newReview = {
+      orderId: String(orderId),
+      listingId: order.listingId,
+      listingTitle: order.listingTitle || "Product",
+      sellerId: order.sellerId,
+      sellerName: order.sellerName || "Seller",
+      reviewerId,
+      reviewerName: reviewerName || order.buyerName || "Buyer",
+      rating: numericRating,
+      comment: (comment || "").trim(),
+      createdAt: new Date(),
+    };
+
+    const result = await db.collection("reviews").insertOne(newReview);
+    res.status(201).json({ _id: result.insertedId, ...newReview });
+  } catch (err) {
+    console.error("POST /api/reviews error:", err);
+    res.status(500).json({ error: "Failed to submit review." });
+  }
+});
+
+// 2. Get reviews by reviewer (User Dashboard -> My Reviews)
+app.get("/api/reviews/user/:userId", async (req, res) => {
+  try {
+    const { userId } = req.params;
+    const reviews = await db
+      .collection("reviews")
+      .find({ reviewerId: userId })
+      .sort({ createdAt: -1 })
+      .toArray();
+    res.json(reviews);
+  } catch (err) {
+    console.error("GET /api/reviews/user error:", err);
+    res.status(500).json({ error: "Failed to load user reviews." });
+  }
+});
+
+// 3. Get reviews for a listing (Public Listing Details page)
+app.get("/api/reviews/listing/:listingId", async (req, res) => {
+  try {
+    const { listingId } = req.params;
+    const reviews = await db
+      .collection("reviews")
+      .find({ listingId })
+      .sort({ createdAt: -1 })
+      .toArray();
+    res.json(reviews);
+  } catch (err) {
+    console.error("GET /api/reviews/listing error:", err);
+    res.status(500).json({ error: "Failed to load listing reviews." });
+  }
+});
+
+// 4. Admin: Get all reviews
+app.get("/api/admin/reviews", async (_req, res) => {
+  try {
+    const reviews = await db
+      .collection("reviews")
+      .find({})
+      .sort({ createdAt: -1 })
+      .toArray();
+    res.json(reviews);
+  } catch (err) {
+    console.error("GET /api/admin/reviews error:", err);
+    res.status(500).json({ error: "Failed to load reviews." });
+  }
+});
+
+// 5. Admin: Delete a review
+app.delete("/api/admin/reviews/:id", async (req, res) => {
+  try {
+    const { id } = req.params;
+    const filter = ObjectId.isValid(id) ? { _id: new ObjectId(id) } : { _id: id };
+
+    const result = await db.collection("reviews").deleteOne(filter);
+    if (result.deletedCount === 0) {
+      return res.status(404).json({ error: "Review not found." });
+    }
+
+    res.json({ success: true, message: "Review deleted." });
+  } catch (err) {
+    console.error("DELETE /api/admin/reviews/:id error:", err);
+    res.status(500).json({ error: "Failed to delete review." });
+  }
+});
+
+
+
+
+
+
+
+
 
 start();
