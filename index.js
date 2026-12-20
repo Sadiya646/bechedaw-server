@@ -1458,6 +1458,97 @@ app.delete("/api/admin/reviews/:id", async (req, res) => {
   }
 });
 
+// ================= CHALLENGE 3: AUTH & RBAC MIDDLEWARE =================
+// Supports BetterAuth session cookie / Authorization Bearer token
+// and verifies real role & sellerStatus directly from MongoDB `user` / `users` collection.
+
+const getUserCollection = () => db.collection("user"); // BetterAuth default collection
+
+const verifyAuth = async (req, res, next) => {
+  try {
+    // 1. Extract token from Authorization header or BetterAuth cookie
+    const authHeader = req.headers.authorization || "";
+    const bearerToken = authHeader.startsWith("Bearer ")
+      ? authHeader.slice(7).trim()
+      : null;
+
+    // 2. Fallback: look up BetterAuth session token in MongoDB `session` collection
+    let sessionDoc = null;
+    if (bearerToken) {
+      sessionDoc = await db.collection("session").findOne({ token: bearerToken });
+    }
+
+    // Also accept raw cookie if frontend sends credentials: "include"
+    if (!sessionDoc && req.headers.cookie) {
+      const match = req.headers.cookie.match(/better-auth\.session_token=([^;]+)/);
+      if (match?.[1]) {
+        const rawToken = decodeURIComponent(match[1]).split(".")[0];
+        sessionDoc = await db.collection("session").findOne({ token: rawToken });
+      }
+    }
+
+    let userId = sessionDoc?.userId ? String(sessionDoc.userId) : null;
+
+    // Transitional fallback header for testing if cookie isn't forwarded across localhost ports
+    if (!userId && req.headers["x-user-id"]) {
+      userId = String(req.headers["x-user-id"]);
+    }
+
+    if (!userId) {
+      return res.status(401).json({ error: "Unauthorized: Please login first." });
+    }
+
+    // Fetch real user record from DB (never trust role from req.body)
+    const userFilter = ObjectId.isValid(userId)
+      ? { $or: [{ _id: new ObjectId(userId) }, { id: userId }] }
+      : { $or: [{ _id: userId }, { id: userId }] };
+
+    const user = await getUserCollection().findOne(userFilter);
+    if (!user) {
+      return res.status(401).json({ error: "Unauthorized: User not found." });
+    }
+
+    if (user.isBlocked || user.isBanned) {
+      return res.status(403).json({ error: "Your account has been suspended by admin." });
+    }
+
+    req.user = {
+      id: String(user.id || user._id),
+      name: user.name || "User",
+      email: user.email || "",
+      role: user.role || "user",
+      sellerStatus: user.sellerStatus || "none",
+    };
+
+    next();
+  } catch (err) {
+    console.error("verifyAuth error:", err);
+    res.status(401).json({ error: "Unauthorized: Invalid session." });
+  }
+};
+
+const verifyAdmin = (req, res, next) => {
+  if (!req.user || req.user.role !== "admin") {
+    return res.status(403).json({ error: "Forbidden: Admin access only." });
+  }
+  next();
+};
+
+const verifyApprovedSeller = (req, res, next) => {
+  if (!req.user) {
+    return res.status(401).json({ error: "Unauthorized." });
+  }
+  if (req.user.role === "admin") return next();
+  if (req.user.role !== "seller" || req.user.sellerStatus !== "approved") {
+    return res.status(403).json({
+      error: "Forbidden: Only approved sellers can perform this action.",
+    });
+  }
+  next();
+};
+
+
+
 
 
 // ================= SSLCOMMERZ PAYMENT ROUTES =================
