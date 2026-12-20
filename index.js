@@ -6,8 +6,16 @@ import { toNodeHandler } from "better-auth/node";
 import { GoogleGenAI } from "@google/genai";
 import { connectDB, db } from "./lib/db.js";
 import { auth } from "./lib/auth.js";
+import SSLCommerzPayment from "sslcommerz-lts";
+
 
 dotenv.config();
+
+
+const store_id = process.env.SSLCOMMERZ_STORE_ID;
+const store_passwd = process.env.SSLCOMMERZ_STORE_PASS;
+const is_live = process.env.SSLCOMMERZ_IS_LIVE === "true"; // false for sandbox
+
 
 const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
 
@@ -1452,7 +1460,155 @@ app.delete("/api/admin/reviews/:id", async (req, res) => {
 
 
 
+// ================= SSLCOMMERZ PAYMENT ROUTES =================
 
+// 1. Initiate Payment & Create Pending Order
+app.post("/api/payments/sslcommerz/init", async (req, res) => {
+  try {
+    const {
+      listingId,
+      listingTitle,
+      listingImage,
+      price,
+      sellerId,
+      sellerName,
+      buyerId,
+      buyerName,
+      buyerEmail,
+      buyerPhone,
+      shippingAddress,
+      buyerRole,
+    } = req.body;
+
+    if (!listingId || !buyerId || !shippingAddress || !price) {
+      return res.status(400).json({ error: "Missing required order fields." });
+    }
+
+    if (await isUserBlocked(buyerId)) {
+      return res.status(403).json({
+        error: "Your account has been blocked by admin.",
+      });
+    }
+
+    if (buyerRole === "seller") {
+      return res.status(403).json({
+        error: "Seller accounts are not allowed to purchase products.",
+      });
+    }
+
+    const tranId = `TXN_${Date.now()}_${Math.floor(Math.random() * 1000)}`;
+    const clientUrl = process.env.CLIENT_URL || "http://localhost:3000";
+    const serverUrl = process.env.SERVER_URL || `http://localhost:${PORT}`;
+
+    // Save pending order in DB first
+    const newOrder = {
+      listingId: String(listingId),
+      listingTitle: listingTitle || "Bechedaw Product",
+      listingImage: listingImage || "",
+      price: Number(price),
+      sellerId: String(sellerId || ""),
+      sellerName: sellerName || "Seller",
+      buyerId: String(buyerId),
+      buyerName: buyerName || "Buyer",
+      buyerEmail: buyerEmail || "customer@example.com",
+      buyerPhone: buyerPhone || "01700000000",
+      shippingAddress,
+      paymentMethod: "SSLCommerz (bKash/Nagad/Card)",
+      paymentStatus: "pending",
+      transactionId: tranId,
+      status: "pending",
+      createdAt: new Date(),
+    };
+
+    await db.collection("orders").insertOne(newOrder);
+
+    const data = {
+      total_amount: Number(price),
+      currency: "BDT",
+      tran_id: tranId,
+      success_url: `${serverUrl}/api/payments/sslcommerz/success/${tranId}`,
+      fail_url: `${serverUrl}/api/payments/sslcommerz/fail/${tranId}`,
+      cancel_url: `${serverUrl}/api/payments/sslcommerz/cancel/${tranId}`,
+      ipn_url: `${serverUrl}/api/payments/sslcommerz/ipn`,
+      shipping_method: "Courier",
+      product_name: listingTitle || "Pre-owned Product",
+      product_category: "Marketplace",
+      product_profile: "general",
+      cus_name: buyerName || "Buyer",
+      cus_email: buyerEmail || "customer@example.com",
+      cus_add1: shippingAddress,
+      cus_city: "Dhaka",
+      cus_country: "Bangladesh",
+      cus_phone: buyerPhone || "01700000000",
+      ship_name: buyerName || "Buyer",
+      ship_add1: shippingAddress,
+      ship_city: "Dhaka",
+      ship_postcode: 1200,
+      ship_country: "Bangladesh",
+    };
+
+    const sslcz = new SSLCommerzPayment(store_id, store_passwd, is_live);
+    const apiResponse = await sslcz.init(data);
+
+    if (apiResponse?.GatewayPageURL) {
+      return res.json({ url: apiResponse.GatewayPageURL, tranId });
+    } else {
+      return res.status(400).json({ error: "Failed to create payment session." });
+    }
+  } catch (err) {
+    console.error("SSLCommerz init error:", err);
+    res.status(500).json({ error: "Payment initialization failed." });
+  }
+});
+
+// 2. Payment Success Callback
+app.post("/api/payments/sslcommerz/success/:tranId", async (req, res) => {
+  const { tranId } = req.params;
+  const clientUrl = process.env.CLIENT_URL || "http://localhost:3000";
+
+  try {
+    const order = await db.collection("orders").findOne({ transactionId: tranId });
+    if (order) {
+      await db.collection("orders").updateOne(
+        { transactionId: tranId },
+        { $set: { paymentStatus: "paid", status: "confirmed", paidAt: new Date() } }
+      );
+
+      // Mark listing as sold
+      if (ObjectId.isValid(order.listingId)) {
+        await db.collection("listings").updateOne(
+          { _id: new ObjectId(order.listingId) },
+          { $set: { status: "sold" } }
+        );
+      }
+    }
+    res.redirect(`${clientUrl}/payment/success?tranId=${tranId}`);
+  } catch (err) {
+    console.error("SSLCommerz success error:", err);
+    res.redirect(`${clientUrl}/payment/fail?tranId=${tranId}`);
+  }
+});
+
+// 3. Payment Fail & Cancel Callbacks
+app.post("/api/payments/sslcommerz/fail/:tranId", async (req, res) => {
+  const { tranId } = req.params;
+  const clientUrl = process.env.CLIENT_URL || "http://localhost:3000";
+  await db.collection("orders").updateOne(
+    { transactionId: tranId },
+    { $set: { paymentStatus: "failed", status: "cancelled" } }
+  );
+  res.redirect(`${clientUrl}/payment/fail?tranId=${tranId}`);
+});
+
+app.post("/api/payments/sslcommerz/cancel/:tranId", async (req, res) => {
+  const { tranId } = req.params;
+  const clientUrl = process.env.CLIENT_URL || "http://localhost:3000";
+  await db.collection("orders").updateOne(
+    { transactionId: tranId },
+    { $set: { paymentStatus: "cancelled", status: "cancelled" } }
+  );
+  res.redirect(`${clientUrl}/payment/fail?tranId=${tranId}&cancelled=true`);
+});
 
 
 
