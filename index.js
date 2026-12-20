@@ -1748,6 +1748,68 @@ app.get("/api/admin/transactions", verifyAuth, verifyAdmin, async (_req, res) =>
   }
 });
 
+// ================= ADMIN LISTING APPROVAL & FEATURE =================
+app.patch("/api/admin/listings/:id/status", verifyAuth, verifyAdmin, async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { status, isFeatured } = req.body;
+    const filter = ObjectId.isValid(id) ? { _id: new ObjectId(id) } : { _id: id };
+
+    const update = { updatedAt: new Date() };
+    if (status && ["pending", "approved", "active", "rejected", "sold"].includes(status)) {
+      update.status = status;
+    }
+    if (typeof isFeatured === "boolean") {
+      update.isFeatured = isFeatured;
+    }
+
+    const result = await db.collection("listings").updateOne(filter, { $set: update });
+    if (result.matchedCount === 0) {
+      return res.status(404).json({ error: "Listing not found." });
+    }
+    res.json({ success: true, update });
+  } catch (err) {
+    console.error("PATCH /api/admin/listings/:id/status error:", err);
+    res.status(500).json({ error: "Failed to update listing." });
+  }
+});
+
+// ================= ORDER STATUS FLOW (SHIPPED / DELIVERED) =================
+app.patch("/api/orders/:id/status", verifyAuth, async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { status } = req.body;
+    const allowed = ["pending", "confirmed", "shipped", "delivered", "cancelled", "refunded"];
+    if (!allowed.includes(status)) {
+      return res.status(400).json({ error: "Invalid order status." });
+    }
+
+    const filter = ObjectId.isValid(id) ? { _id: new ObjectId(id) } : { _id: id };
+    const order = await db.collection("orders").findOne(filter);
+    if (!order) {
+      return res.status(404).json({ error: "Order not found." });
+    }
+
+    // Only buyer can mark delivered; seller/admin can mark shipped
+    if (status === "shipped" && req.user.role !== "admin" && order.sellerId !== req.user.id) {
+      return res.status(403).json({ error: "Only the seller or admin can mark an order as shipped." });
+    }
+    if (status === "delivered" && req.user.role !== "admin" && order.buyerId !== req.user.id) {
+      return res.status(403).json({ error: "Only the buyer or admin can mark an order as delivered." });
+    }
+
+    await db.collection("orders").updateOne(filter, {
+      $set: { status, updatedAt: new Date() },
+    });
+
+    res.json({ success: true, status });
+  } catch (err) {
+    console.error("PATCH /api/orders/:id/status error:", err);
+    res.status(500).json({ error: "Failed to update order status." });
+  }
+});
+
+
 
 
 
