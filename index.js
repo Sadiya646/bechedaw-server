@@ -3,10 +3,13 @@ import cors from "cors";
 import dotenv from "dotenv";
 import { ObjectId } from "mongodb";
 import { toNodeHandler } from "better-auth/node";
+import { GoogleGenAI } from "@google/genai";
 import { connectDB, db } from "./lib/db.js";
 import { auth } from "./lib/auth.js";
 
 dotenv.config();
+
+const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
 
 const app = express();
 const PORT = process.env.PORT || 5000;
@@ -19,7 +22,6 @@ app.use(
     allowedHeaders: ["Content-Type", "Authorization"],
   })
 );
-
 
 // Block login if user account is marked isBlocked: true
 app.post("/api/auth/sign-in/email", express.json(), async (req, res, next) => {
@@ -61,6 +63,71 @@ app.get("/", (_req, res) => {
   res.json({ status: "ok", message: "Bechedaw API running" });
 });
 
+// Challenge 1: Bechedaw AI Shopping Assistant
+app.post("/api/ai/chat", async (req, res) => {
+  try {
+    const { message } = req.body;
+    if (!message || !message.trim()) {
+      return res.status(400).json({ error: "Message is required." });
+    }
+
+    if (!process.env.GEMINI_API_KEY) {
+      return res
+        .status(500)
+        .json({ error: "GEMINI_API_KEY is missing in server .env" });
+    }
+
+    // Fetch real platform data safely (no sensitive user info)
+    const [listings, categories] = await Promise.all([
+      db
+        .collection("listings")
+        .find({ status: { $ne: "deleted" } })
+        .project({
+          title: 1,
+          price: 1,
+          category: 1,
+          condition: 1,
+          location: 1,
+          status: 1,
+        })
+        .sort({ createdAt: -1 })
+        .limit(40)
+        .toArray(),
+      db.collection("categories").find().project({ name: 1, slug: 1 }).toArray(),
+    ]);
+
+    const systemPrompt = `
+You are "Bechedaw Assistant", a helpful, friendly AI shopping assistant for Bechedaw.com (a community buy & sell marketplace for pre-owned goods in Bangladesh).
+
+RULES:
+- Recommend ONLY listings from the REAL PLATFORM DATA below. Never invent listings, prices, or availability.
+- Prices are in BDT (৳).
+- Answer FAQs about buying, selling, Stripe payments, seller approval, and reviews clearly and concisely.
+- Reply in the same language the user uses (English or Bangla/Banglish).
+
+CATEGORIES:
+${JSON.stringify(categories)}
+
+AVAILABLE LISTINGS:
+${JSON.stringify(listings)}
+`;
+
+    const response = await ai.models.generateContent({
+      model: "gemini-2.5-flash",
+      contents: `${systemPrompt}\n\nUser Question: ${message.trim()}`,
+    });
+
+    res.json({
+      reply: response.text || "Sorry, I couldn't generate a response.",
+    });
+  } catch (err) {
+    console.error("AI Assistant error:", err);
+    res
+      .status(500)
+      .json({ error: "AI Assistant failed to respond. Please try again." });
+  }
+});
+
 // 1. Get all categories
 app.get("/api/categories", async (req, res) => {
   try {
@@ -93,7 +160,7 @@ app.get("/api/listings", async (req, res) => {
     }
 
     if (category && category !== "all") {
-      query.category = category;
+      query.category = { $regex: new RegExp(`^${category.trim()}$`, "i") };
     }
     if (condition && condition !== "all") {
       query.condition = condition;
@@ -184,6 +251,7 @@ app.post("/api/listings", async (req, res) => {
     res.status(500).json({ error: err.message || "Failed to create listing" });
   }
 });
+
 // 5. Get listings by seller id
 app.get("/api/seller/listings/:sellerId", async (req, res) => {
   try {
@@ -268,6 +336,7 @@ app.delete("/api/listings/:id", async (req, res) => {
     res.status(500).json({ error: "Failed to delete listing" });
   }
 });
+
 // 8. Create new order (buyer only - sellers cannot buy anything)
 app.post("/api/orders", async (req, res) => {
   try {
@@ -342,8 +411,6 @@ app.get("/api/orders/buyer/:buyerId", async (req, res) => {
   }
 });
 
-
-
 // 9b. Get Orders by Seller ID (Received Orders)
 app.get("/api/orders/seller/:sellerId", async (req, res) => {
   try {
@@ -392,7 +459,6 @@ app.patch("/api/orders/:id", async (req, res) => {
   }
 });
 
-
 // 9d. Cancel Order (Buyer only - only allowed if status is pending)
 app.patch("/api/orders/:id/cancel", async (req, res) => {
   try {
@@ -426,7 +492,6 @@ app.patch("/api/orders/:id/cancel", async (req, res) => {
     res.status(500).json({ error: "Failed to cancel order." });
   }
 });
-
 
 // 10. Toggle Wishlist (Add if not saved, Remove if already saved)
 app.post("/api/wishlist/toggle", async (req, res) => {
@@ -499,7 +564,6 @@ app.get("/api/wishlist/:userId/:listingId", async (req, res) => {
   }
 });
 
-
 // 13. Apply to become a seller
 app.post("/api/seller/apply", async (req, res) => {
   try {
@@ -534,7 +598,6 @@ app.post("/api/seller/apply", async (req, res) => {
 
     await db.collection("sellerApplications").insertOne(application);
 
-    // Also update user's sellerStatus in BetterAuth 'user' collection
     const userFilter = ObjectId.isValid(userId)
       ? { _id: new ObjectId(userId) }
       : { id: userId };
@@ -611,9 +674,7 @@ app.patch("/api/seller/profile/:userId", async (req, res) => {
       });
     }
 
-    const updateData = {
-      updatedAt: new Date(),
-    };
+    const updateData = { updatedAt: new Date() };
     if (name !== undefined) updateData.name = name.trim();
     if (shopName !== undefined) updateData.shopName = shopName.trim();
     if (phone !== undefined) updateData.phone = phone.trim();
@@ -626,7 +687,6 @@ app.patch("/api/seller/profile/:userId", async (req, res) => {
 
     await db.collection("user").updateOne(userFilter, { $set: updateData });
 
-    // Also keep latest sellerApplication in sync if it exists
     await db.collection("sellerApplications").updateOne(
       { userId },
       {
@@ -639,13 +699,16 @@ app.patch("/api/seller/profile/:userId", async (req, res) => {
       }
     );
 
-    res.json({ success: true, message: "Profile updated successfully!", profile: updateData });
+    res.json({
+      success: true,
+      message: "Profile updated successfully!",
+      profile: updateData,
+    });
   } catch (err) {
     console.error("PATCH /api/seller/profile error:", err);
     res.status(500).json({ error: "Failed to update seller profile." });
   }
 });
-
 
 // 17. Get User (Buyer) Profile by userId
 app.get("/api/user/profile/:userId", async (req, res) => {
@@ -661,7 +724,7 @@ app.get("/api/user/profile/:userId", async (req, res) => {
       email: user?.email || "",
       phone: user?.phone || "",
       address: user?.address || "",
-      image:user?.image || "",
+      image: user?.image || "",
     });
   } catch (err) {
     console.error("GET /api/user/profile error:", err);
@@ -728,7 +791,6 @@ app.get("/api/admin/stats", async (req, res) => {
     res.status(500).json({ error: "Failed to load admin stats." });
   }
 });
-
 
 // 20. Admin: Get all Seller Applications
 app.get("/api/admin/seller-applications", async (req, res) => {
@@ -839,7 +901,6 @@ app.patch("/api/admin/users/:userId/role", async (req, res) => {
   }
 });
 
-
 // 24. Admin: Block or Unblock a User/Seller
 app.patch("/api/admin/users/:userId/block", async (req, res) => {
   try {
@@ -882,7 +943,6 @@ app.patch("/api/admin/users/:userId/block", async (req, res) => {
     res.status(500).json({ error: "Failed to update block status." });
   }
 });
-
 
 // 25. Admin: Get all Orders
 app.get("/api/admin/orders", async (_req, res) => {
@@ -932,11 +992,10 @@ app.patch("/api/admin/orders/:id/status", async (req, res) => {
   }
 });
 
-
 // 27. Admin: Create Category
 app.post("/api/admin/categories", async (req, res) => {
   try {
-    const { name, slug, icon, description, adminRole } = req.body;
+    const { name, slug, icon, image, description, adminRole } = req.body;
 
     if (adminRole && adminRole !== "admin") {
       return res.status(403).json({ error: "Admin access required." });
@@ -964,6 +1023,7 @@ app.post("/api/admin/categories", async (req, res) => {
       name: name.trim(),
       slug: cleanSlug,
       icon: icon?.trim() || "📦",
+      image: image?.trim() || "",
       description: description?.trim() || "",
       listingCount: 0,
       createdAt: new Date(),
@@ -981,7 +1041,7 @@ app.post("/api/admin/categories", async (req, res) => {
 app.patch("/api/admin/categories/:id", async (req, res) => {
   try {
     const { id } = req.params;
-    const { name, slug, icon, description, adminRole } = req.body;
+    const { name, slug, icon, image, description, adminRole } = req.body;
 
     if (adminRole && adminRole !== "admin") {
       return res.status(403).json({ error: "Admin access required." });
@@ -1003,6 +1063,7 @@ app.patch("/api/admin/categories/:id", async (req, res) => {
         .replace(/(^-|-$)/g, "");
     }
     if (typeof icon === "string") updateData.icon = icon.trim() || "📦";
+    if (typeof image === "string") updateData.image = image.trim();
     if (typeof description === "string") updateData.description = description.trim();
 
     await db.collection("categories").updateOne(filter, { $set: updateData });
@@ -1030,9 +1091,6 @@ app.delete("/api/admin/categories/:id", async (req, res) => {
     res.status(500).json({ error: "Failed to delete category." });
   }
 });
-
-
-
 
 async function start() {
   await connectDB();
