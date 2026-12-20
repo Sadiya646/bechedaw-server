@@ -1551,70 +1551,91 @@ const verifyApprovedSeller = (req, res, next) => {
 
 
 
-// ================= SSLCOMMERZ PAYMENT ROUTES =================
+// ================= SSLCOMMERZ + PAYMENTS COLLECTION (SECURED) =================
 
-// 1. Initiate Payment & Create Pending Order
+// 1. Initiate Payment (DB Price Lookup + Duplicate Guard + Pending Payment Record)
 app.post("/api/payments/sslcommerz/init", async (req, res) => {
   try {
     const {
       listingId,
-      listingTitle,
-      listingImage,
-      price,
-      sellerId,
-      sellerName,
       buyerId,
       buyerName,
       buyerEmail,
       buyerPhone,
       shippingAddress,
-      buyerRole,
     } = req.body;
 
-    if (!listingId || !buyerId || !shippingAddress || !price) {
+    if (!listingId || !buyerId || !shippingAddress) {
       return res.status(400).json({ error: "Missing required order fields." });
     }
 
     if (await isUserBlocked(buyerId)) {
-      return res.status(403).json({
-        error: "Your account has been blocked by admin.",
-      });
+      return res.status(403).json({ error: "Your account has been blocked by admin." });
     }
 
-    if (buyerRole === "seller") {
-      return res.status(403).json({
-        error: "Seller accounts are not allowed to purchase products.",
-      });
+    // Fetch real listing from DB (NEVER trust frontend-supplied price!)
+    const listingFilter = ObjectId.isValid(listingId)
+      ? { _id: new ObjectId(listingId) }
+      : { _id: listingId };
+    const listing = await db.collection("listings").findOne(listingFilter);
+
+    if (!listing) {
+      return res.status(404).json({ error: "Listing not found." });
+    }
+    if (listing.status === "sold") {
+      return res.status(400).json({ error: "This item has already been sold." });
     }
 
-    const tranId = `TXN_${Date.now()}_${Math.floor(Math.random() * 1000)}`;
+    const verifiedAmount = Number(listing.price);
+    if (!verifiedAmount || verifiedAmount <= 0) {
+      return res.status(400).json({ error: "Invalid listing price." });
+    }
+
+    const tranId = `TXN_${Date.now()}_${Math.floor(Math.random() * 10000)}`;
     const clientUrl = process.env.CLIENT_URL || "http://localhost:3000";
     const serverUrl = process.env.SERVER_URL || `http://localhost:${PORT}`;
 
-    // Save pending order in DB first
+    // Save pending order
     const newOrder = {
-      listingId: String(listingId),
-      listingTitle: listingTitle || "Bechedaw Product",
-      listingImage: listingImage || "",
-      price: Number(price),
-      sellerId: String(sellerId || ""),
-      sellerName: sellerName || "Seller",
+      listingId: String(listing._id),
+      listingTitle: listing.title || "Bechedaw Product",
+      listingImage: listing.images?.[0] || "",
+      price: verifiedAmount,
+      sellerId: String(listing.sellerId || ""),
+      sellerName: listing.sellerName || "Seller",
       buyerId: String(buyerId),
       buyerName: buyerName || "Buyer",
       buyerEmail: buyerEmail || "customer@example.com",
       buyerPhone: buyerPhone || "01700000000",
-      shippingAddress,
-      paymentMethod: "SSLCommerz (bKash/Nagad/Card)",
+      shippingAddress: shippingAddress.trim(),
+      paymentMethod: "SSLCommerz",
       paymentStatus: "pending",
       transactionId: tranId,
       status: "pending",
       createdAt: new Date(),
+      updatedAt: new Date(),
     };
 
-    await db.collection("orders").insertOne(newOrder);
+    const orderResult = await db.collection("orders").insertOne(newOrder);
+
+    // Save pending transaction record in dedicated `payments` collection
+    await db.collection("payments").insertOne({
+      orderId: String(orderResult.insertedId),
+      transactionId: tranId,
+      buyerId: String(buyerId),
+      buyerName: buyerName || "Buyer",
+      sellerId: String(listing.sellerId || ""),
+      sellerName: listing.sellerName || "Seller",
+      listingTitle: listing.title || "Product",
+      amount: verifiedAmount,
+      method: "SSLCommerz",
+      status: "pending",
+      gatewayResponse: null,
+      createdAt: new Date(),
+    });
 
     const data = {
-      total_amount: Number(price),
+      total_amount: verifiedAmount,
       currency: "BDT",
       tran_id: tranId,
       success_url: `${serverUrl}/api/payments/sslcommerz/success/${tranId}`,
@@ -1622,8 +1643,8 @@ app.post("/api/payments/sslcommerz/init", async (req, res) => {
       cancel_url: `${serverUrl}/api/payments/sslcommerz/cancel/${tranId}`,
       ipn_url: `${serverUrl}/api/payments/sslcommerz/ipn`,
       shipping_method: "Courier",
-      product_name: listingTitle || "Pre-owned Product",
-      product_category: "Marketplace",
+      product_name: listing.title || "Pre-owned Product",
+      product_category: listing.category || "Marketplace",
       product_profile: "general",
       cus_name: buyerName || "Buyer",
       cus_email: buyerEmail || "customer@example.com",
@@ -1643,33 +1664,36 @@ app.post("/api/payments/sslcommerz/init", async (req, res) => {
 
     if (apiResponse?.GatewayPageURL) {
       return res.json({ url: apiResponse.GatewayPageURL, tranId });
-    } else {
-      return res.status(400).json({ error: "Failed to create payment session." });
     }
+    return res.status(400).json({ error: "Failed to create payment session." });
   } catch (err) {
     console.error("SSLCommerz init error:", err);
     res.status(500).json({ error: "Payment initialization failed." });
   }
 });
 
-// 2. Payment Success Callback
+// 2. Payment Success Callback (Updates `orders`, `payments`, and `listings`)
 app.post("/api/payments/sslcommerz/success/:tranId", async (req, res) => {
   const { tranId } = req.params;
   const clientUrl = process.env.CLIENT_URL || "http://localhost:3000";
 
   try {
     const order = await db.collection("orders").findOne({ transactionId: tranId });
-    if (order) {
+    if (order && order.paymentStatus !== "paid") {
       await db.collection("orders").updateOne(
         { transactionId: tranId },
-        { $set: { paymentStatus: "paid", status: "confirmed", paidAt: new Date() } }
+        { $set: { paymentStatus: "paid", status: "confirmed", paidAt: new Date(), updatedAt: new Date() } }
       );
 
-      // Mark listing as sold
+      await db.collection("payments").updateOne(
+        { transactionId: tranId },
+        { $set: { status: "paid", gatewayResponse: req.body || null, paidAt: new Date() } }
+      );
+
       if (ObjectId.isValid(order.listingId)) {
         await db.collection("listings").updateOne(
           { _id: new ObjectId(order.listingId) },
-          { $set: { status: "sold" } }
+          { $set: { status: "sold", updatedAt: new Date() } }
         );
       }
     }
@@ -1686,7 +1710,11 @@ app.post("/api/payments/sslcommerz/fail/:tranId", async (req, res) => {
   const clientUrl = process.env.CLIENT_URL || "http://localhost:3000";
   await db.collection("orders").updateOne(
     { transactionId: tranId },
-    { $set: { paymentStatus: "failed", status: "cancelled" } }
+    { $set: { paymentStatus: "failed", status: "cancelled", updatedAt: new Date() } }
+  );
+  await db.collection("payments").updateOne(
+    { transactionId: tranId },
+    { $set: { status: "failed", gatewayResponse: req.body || null } }
   );
   res.redirect(`${clientUrl}/payment/fail?tranId=${tranId}`);
 });
@@ -1696,11 +1724,29 @@ app.post("/api/payments/sslcommerz/cancel/:tranId", async (req, res) => {
   const clientUrl = process.env.CLIENT_URL || "http://localhost:3000";
   await db.collection("orders").updateOne(
     { transactionId: tranId },
-    { $set: { paymentStatus: "cancelled", status: "cancelled" } }
+    { $set: { paymentStatus: "failed", status: "cancelled", updatedAt: new Date() } }
+  );
+  await db.collection("payments").updateOne(
+    { transactionId: tranId },
+    { $set: { status: "failed", gatewayResponse: req.body || null } }
   );
   res.redirect(`${clientUrl}/payment/fail?tranId=${tranId}&cancelled=true`);
 });
 
+// 4. Admin: Get All Payment Transactions
+app.get("/api/admin/transactions", verifyAuth, verifyAdmin, async (_req, res) => {
+  try {
+    const transactions = await db
+      .collection("payments")
+      .find({})
+      .sort({ createdAt: -1 })
+      .toArray();
+    res.json(transactions);
+  } catch (err) {
+    console.error("GET /api/admin/transactions error:", err);
+    res.status(500).json({ error: "Failed to load transactions." });
+  }
+});
 
 
 
