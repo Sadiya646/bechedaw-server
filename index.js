@@ -3,19 +3,17 @@ import cors from "cors";
 import dotenv from "dotenv";
 import { ObjectId } from "mongodb";
 import { toNodeHandler } from "better-auth/node";
+import { createRemoteJWKSet, jwtVerify } from "jose";
 import { GoogleGenAI } from "@google/genai";
 import { connectDB, db } from "./lib/db.js";
 import { auth } from "./lib/auth.js";
 import SSLCommerzPayment from "sslcommerz-lts";
 
-
 dotenv.config();
-
 
 const store_id = process.env.SSLCOMMERZ_STORE_ID;
 const store_passwd = process.env.SSLCOMMERZ_STORE_PASS;
 const is_live = process.env.SSLCOMMERZ_IS_LIVE === "true"; // false for sandbox
-
 
 const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
 
@@ -24,10 +22,10 @@ const PORT = process.env.PORT || 5000;
 
 app.use(
   cors({
-    origin: process.env.CLIENT_URL || "http://localhost:3000",
+    origin: ["http://localhost:3000", process.env.CLIENT_URL].filter(Boolean),
     credentials: true,
     methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-    allowedHeaders: ["Content-Type", "Authorization"],
+    allowedHeaders: ["Content-Type", "Authorization", "x-user-id"],
   })
 );
 
@@ -56,6 +54,12 @@ app.all("/api/auth/*splat", toNodeHandler(auth));
 
 app.use(express.json());
 
+// ================= CHALLENGE 3: JWT & RBAC MIDDLEWARE =================
+const SERVER_URL = process.env.BASE_URL || `http://localhost:${PORT}`;
+const JWKS = createRemoteJWKSet(new URL(`${SERVER_URL}/api/auth/jwks`));
+
+const getUserCollection = () => db.collection("user");
+
 // Helper: Check if a user is blocked by admin
 async function isUserBlocked(userId) {
   if (!userId) return false;
@@ -63,15 +67,155 @@ async function isUserBlocked(userId) {
     ? { _id: new ObjectId(userId) }
     : { id: userId };
 
-  const user = await db.collection("user").findOne(userFilter);
-  return Boolean(user?.isBlocked);
+  const user = await getUserCollection().findOne(userFilter);
+  return Boolean(user?.isBlocked || user?.isBanned);
 }
 
+// Strict BetterAuth JWT Verification Middleware
+async function verifyJWT(req, res, next) {
+  try {
+    const authHeader = req.headers.authorization;
+    if (!authHeader || !authHeader.startsWith("Bearer ")) {
+      return res.status(401).json({ error: "Unauthorized: Missing Bearer token" });
+    }
+
+    const token = authHeader.split(" ")[1];
+    const { payload } = await jwtVerify(token, JWKS);
+
+    const userId = payload.id || payload.sub;
+    if (!userId) {
+      return res.status(401).json({ error: "Unauthorized: Invalid token payload" });
+    }
+
+    if (await isUserBlocked(userId)) {
+      return res.status(403).json({ error: "Your account has been suspended by admin." });
+    }
+
+    req.user = {
+      id: String(userId),
+      email: payload.email || "",
+      name: payload.name || "User",
+      role: payload.role || "user",
+      sellerStatus: payload.sellerStatus || "none",
+    };
+
+    next();
+  } catch (err) {
+    console.error("JWT Verification Error:", err.message);
+    return res.status(401).json({ error: "Unauthorized: Invalid or expired token" });
+  }
+}
+
+// Hybrid Auth Middleware: Verifies BetterAuth JWT first, then falls back to session cookie / x-user-id
+async function verifyAuth(req, res, next) {
+  try {
+    const authHeader = req.headers.authorization || "";
+    const bearerToken = authHeader.startsWith("Bearer ")
+      ? authHeader.slice(7).trim()
+      : null;
+
+    // 1. Try BetterAuth JWT verification first
+    if (bearerToken) {
+      try {
+        const { payload } = await jwtVerify(bearerToken, JWKS);
+        const jwtUserId = payload.id || payload.sub;
+        if (jwtUserId) {
+          if (await isUserBlocked(jwtUserId)) {
+            return res.status(403).json({ error: "Your account has been suspended by admin." });
+          }
+          req.user = {
+            id: String(jwtUserId),
+            name: payload.name || "User",
+            email: payload.email || "",
+            role: payload.role || "user",
+            sellerStatus: payload.sellerStatus || "none",
+          };
+          return next();
+        }
+      } catch {
+        // Not a JWT; fall through to BetterAuth DB session lookup below
+      }
+    }
+
+    // 2. Fallback: look up BetterAuth session token in MongoDB `session` collection
+    let sessionDoc = null;
+    if (bearerToken) {
+      sessionDoc = await db.collection("session").findOne({ token: bearerToken });
+    }
+
+    if (!sessionDoc && req.headers.cookie) {
+      const match = req.headers.cookie.match(/better-auth\.session_token=([^;]+)/);
+      if (match?.[1]) {
+        const rawToken = decodeURIComponent(match[1]).split(".")[0];
+        sessionDoc = await db.collection("session").findOne({ token: rawToken });
+      }
+    }
+
+    let userId = sessionDoc?.userId ? String(sessionDoc.userId) : null;
+
+    // Transitional fallback header for testing
+    if (!userId && req.headers["x-user-id"]) {
+      userId = String(req.headers["x-user-id"]);
+    }
+
+    if (!userId) {
+      return res.status(401).json({ error: "Unauthorized: Please login first." });
+    }
+
+    const userFilter = ObjectId.isValid(userId)
+      ? { $or: [{ _id: new ObjectId(userId) }, { id: userId }] }
+      : { $or: [{ _id: userId }, { id: userId }] };
+
+    const user = await getUserCollection().findOne(userFilter);
+    if (!user) {
+      return res.status(401).json({ error: "Unauthorized: User not found." });
+    }
+
+    if (user.isBlocked || user.isBanned) {
+      return res.status(403).json({ error: "Your account has been suspended by admin." });
+    }
+
+    req.user = {
+      id: String(user.id || user._id),
+      name: user.name || "User",
+      email: user.email || "",
+      role: user.role || "user",
+      sellerStatus: user.sellerStatus || "none",
+    };
+
+    next();
+  } catch (err) {
+    console.error("verifyAuth error:", err);
+    res.status(401).json({ error: "Unauthorized: Invalid session." });
+  }
+}
+
+function verifyAdmin(req, res, next) {
+  if (!req.user || req.user.role !== "admin") {
+    return res.status(403).json({ error: "Forbidden: Admin access only." });
+  }
+  next();
+}
+
+function verifyApprovedSeller(req, res, next) {
+  if (!req.user) {
+    return res.status(401).json({ error: "Unauthorized." });
+  }
+  if (req.user.role === "admin") return next();
+  if (req.user.role !== "seller" || req.user.sellerStatus !== "approved") {
+    return res.status(403).json({
+      error: "Forbidden: Only approved sellers can perform this action.",
+    });
+  }
+  next();
+}
+
+// ================= HEALTH CHECK =================
 app.get("/", (_req, res) => {
   res.json({ status: "ok", message: "Bechedaw API running" });
 });
 
-// Challenge 1: Bechedaw AI Shopping Assistant
+// ================= CHALLENGE 1: AI ASSISTANT =================
 app.post("/api/ai/chat", async (req, res) => {
   try {
     const { message } = req.body;
@@ -85,7 +229,6 @@ app.post("/api/ai/chat", async (req, res) => {
         .json({ error: "GEMINI_API_KEY is missing in server .env" });
     }
 
-    // Fetch real platform data safely (no sensitive user info)
     const [listings, categories] = await Promise.all([
       db
         .collection("listings")
@@ -111,7 +254,7 @@ RULES:
 - Recommend ONLY listings from the REAL PLATFORM DATA below. Never invent listings, prices, or availability.
 - Prices are in BDT (৳).
 - When a user asks for a product or its link (e.g., highest price, lowest price, cheapest, or a specific item), ALWAYS include the clickable link in this exact Markdown format: [Product Title](/listings/LISTING_ID) using the listing's exact _id field.
-- Answer FAQs about buying, selling, Stripe payments, seller approval, and reviews clearly and concisely.
+- Answer FAQs about buying, selling, SSLCommerz payments, seller approval, and reviews clearly and concisely.
 - Reply in the same language the user uses (English or Bangla/Banglish).
 
 CATEGORIES:
@@ -137,17 +280,51 @@ ${JSON.stringify(listings)}
   }
 });
 
-// 1. Get all categories
-app.get("/api/categories", async (req, res) => {
+// ================= CATEGORIES (REAL-TIME COUNT) =================
+app.get("/api/categories", async (_req, res) => {
   try {
-    const categories = await db.collection("categories").find().toArray();
-    res.json(categories);
+    const [categories, countsAgg] = await Promise.all([
+      db.collection("categories").find().toArray(),
+      db
+        .collection("listings")
+        .aggregate([
+          { $match: { status: { $ne: "deleted" } } },
+          {
+            $group: {
+              _id: { $toLower: { $ifNull: ["$category", ""] } },
+              count: { $sum: 1 },
+            },
+          },
+        ])
+        .toArray(),
+    ]);
+
+    const countMap = new Map(countsAgg.map((c) => [c._id, c.count]));
+
+    const enriched = categories.map((cat) => {
+      const slugKey = (cat.slug || "").toLowerCase();
+      const nameKey = (cat.name || "").toLowerCase();
+      const idKey = String(cat._id || "").toLowerCase();
+      const realCount =
+        countMap.get(slugKey) ||
+        countMap.get(nameKey) ||
+        countMap.get(idKey) ||
+        0;
+
+      return {
+        ...cat,
+        listingCount: realCount,
+      };
+    });
+
+    res.json(enriched);
   } catch (err) {
+    console.error("GET /api/categories error:", err);
     res.status(500).json({ error: "Failed to fetch categories" });
   }
 });
 
-// 2. Get all Listings (Backend-driven search, filter, sort & pagination)
+// ================= LISTINGS (SEARCH / FILTER / SORT / PAGINATION) =================
 app.get("/api/listings", async (req, res) => {
   try {
     const {
@@ -164,7 +341,6 @@ app.get("/api/listings", async (req, res) => {
 
     const query = { status: { $ne: "deleted" } };
 
-    // Search by title, description, or location
     if (search.trim()) {
       query.$or = [
         { title: { $regex: search.trim(), $options: "i" } },
@@ -173,22 +349,18 @@ app.get("/api/listings", async (req, res) => {
       ];
     }
 
-    // Filter by category (case-insensitive)
     if (category && category !== "all") {
       query.category = { $regex: new RegExp(`^${category.trim()}$`, "i") };
     }
 
-    // Filter by condition (case-insensitive)
     if (condition && condition !== "all") {
       query.condition = { $regex: new RegExp(`^${condition.trim()}$`, "i") };
     }
 
-    // Filter by location (partial match, case-insensitive)
     if (location && location !== "all") {
       query.location = { $regex: location.trim(), $options: "i" };
     }
 
-    // Filter by price range (min / max)
     if (minPrice !== "" || maxPrice !== "") {
       query.price = {};
       if (minPrice !== "" && !Number.isNaN(Number(minPrice))) {
@@ -200,7 +372,6 @@ app.get("/api/listings", async (req, res) => {
       if (Object.keys(query.price).length === 0) delete query.price;
     }
 
-    // Sort options
     let sortOption = { createdAt: -1 };
     if (sort === "price_asc") sortOption = { price: 1 };
     if (sort === "price_desc") sortOption = { price: -1 };
@@ -233,7 +404,6 @@ app.get("/api/listings", async (req, res) => {
   }
 });
 
-// 3. Get single listing by id
 app.get("/api/listings/:id", async (req, res) => {
   try {
     const { id } = req.params;
@@ -248,24 +418,9 @@ app.get("/api/listings/:id", async (req, res) => {
   }
 });
 
-// 4. Create new listing (seller/admin only)
-app.post("/api/listings", async (req, res) => {
+app.post("/api/listings", verifyAuth, verifyApprovedSeller, async (req, res) => {
   try {
     const body = req.body;
-    const userRole = body.sellerRole || body.userRole || "user";
-
-    if (await isUserBlocked(body.sellerId)) {
-      return res.status(403).json({
-        error: "Your account has been blocked by admin.",
-      });
-    }
-
-    if (userRole !== "seller" && userRole !== "admin") {
-      return res.status(403).json({
-        error: "Only approved sellers can post listings.",
-      });
-    }
-
     const newListing = {
       title: body.title,
       description: body.description,
@@ -274,8 +429,8 @@ app.post("/api/listings", async (req, res) => {
       condition: body.condition || "Used",
       location: body.location,
       images: body.images || [],
-      sellerId: body.sellerId,
-      sellerName: body.sellerName,
+      sellerId: req.user.id,
+      sellerName: req.user.name || body.sellerName || "Seller",
       status: "active",
       createdAt: new Date(),
     };
@@ -288,7 +443,6 @@ app.post("/api/listings", async (req, res) => {
   }
 });
 
-// 5. Get listings by seller id
 app.get("/api/seller/listings/:sellerId", async (req, res) => {
   try {
     const { sellerId } = req.params;
@@ -304,29 +458,17 @@ app.get("/api/seller/listings/:sellerId", async (req, res) => {
   }
 });
 
-// 6. Update listing status/details (owner seller or admin only)
-app.patch("/api/listings/:id", async (req, res) => {
+app.patch("/api/listings/:id", verifyAuth, verifyApprovedSeller, async (req, res) => {
   try {
     const { id } = req.params;
     const filter = ObjectId.isValid(id) ? { _id: new ObjectId(id) } : { _id: id };
-
-    const userRole = req.body.userRole || req.body.sellerRole;
-    if (userRole && userRole !== "seller" && userRole !== "admin") {
-      return res.status(403).json({
-        error: "Only approved sellers can edit listings.",
-      });
-    }
 
     const existingListing = await db.collection("listings").findOne(filter);
     if (!existingListing) {
       return res.status(404).json({ error: "Listing not found" });
     }
 
-    if (
-      userRole !== "admin" &&
-      req.body.sellerId &&
-      existingListing.sellerId !== req.body.sellerId
-    ) {
+    if (req.user.role !== "admin" && existingListing.sellerId !== req.user.id) {
       return res.status(403).json({
         error: "You can only edit your own listings.",
       });
@@ -340,14 +482,7 @@ app.patch("/api/listings/:id", async (req, res) => {
     if (req.body.condition) updateFields.condition = req.body.condition;
     if (req.body.location) updateFields.location = req.body.location;
 
-    const result = await db
-      .collection("listings")
-      .updateOne(filter, { $set: updateFields });
-
-    if (result.matchedCount === 0) {
-      return res.status(404).json({ error: "Listing not found" });
-    }
-
+    await db.collection("listings").updateOne(filter, { $set: updateFields });
     res.json({ success: true, ...updateFields });
   } catch (err) {
     console.error("PATCH /api/listings error:", err);
@@ -355,17 +490,21 @@ app.patch("/api/listings/:id", async (req, res) => {
   }
 });
 
-// 7. Delete Listing (Permanent delete)
-app.delete("/api/listings/:id", async (req, res) => {
+app.delete("/api/listings/:id", verifyAuth, verifyApprovedSeller, async (req, res) => {
   try {
     const { id } = req.params;
     const filter = ObjectId.isValid(id) ? { _id: new ObjectId(id) } : { _id: id };
 
-    const result = await db.collection("listings").deleteOne(filter);
-    if (result.deletedCount === 0) {
+    const existingListing = await db.collection("listings").findOne(filter);
+    if (!existingListing) {
       return res.status(404).json({ error: "Listing not found" });
     }
 
+    if (req.user.role !== "admin" && existingListing.sellerId !== req.user.id) {
+      return res.status(403).json({ error: "You can only delete your own listings." });
+    }
+
+    await db.collection("listings").deleteOne(filter);
     res.json({ success: true, message: "Listing deleted" });
   } catch (err) {
     console.error("DELETE /api/listings error:", err);
@@ -373,34 +512,27 @@ app.delete("/api/listings/:id", async (req, res) => {
   }
 });
 
-// 8. Create new order (buyer only - sellers cannot buy anything)
-app.post("/api/orders", async (req, res) => {
+// ================= ORDERS =================
+app.post("/api/orders", verifyAuth, async (req, res) => {
   try {
     const body = req.body;
-    if (!body.listingId || !body.buyerId || !body.shippingAddress) {
+    if (!body.listingId || !body.shippingAddress) {
       return res.status(400).json({ error: "Missing required fields" });
     }
 
-    if (await isUserBlocked(body.buyerId)) {
-      return res.status(403).json({
-        error: "Your account has been blocked by admin.",
-      });
-    }
-
-    // Seller accounts cannot buy any item
-    if (body.buyerRole === "seller") {
+    if (req.user.role === "seller") {
       return res.status(403).json({
         error: "Seller accounts are not allowed to purchase products.",
       });
     }
 
-    // Extra safety: nobody can buy their own listing
+    let verifiedListing = null;
     if (ObjectId.isValid(body.listingId)) {
-      const listing = await db
+      verifiedListing = await db
         .collection("listings")
         .findOne({ _id: new ObjectId(body.listingId) });
 
-      if (listing && listing.sellerId === body.buyerId) {
+      if (verifiedListing && verifiedListing.sellerId === req.user.id) {
         return res.status(403).json({
           error: "You cannot buy your own listing.",
         });
@@ -409,17 +541,17 @@ app.post("/api/orders", async (req, res) => {
 
     const newOrder = {
       listingId: body.listingId,
-      listingTitle: body.listingTitle,
-      listingImage: body.listingImage || "",
-      price: Number(body.price),
-      sellerId: body.sellerId,
-      sellerName: body.sellerName || "Seller",
-      buyerId: body.buyerId,
-      buyerName: body.buyerName || "Buyer",
+      listingTitle: verifiedListing?.title || body.listingTitle,
+      listingImage: verifiedListing?.images?.[0] || body.listingImage || "",
+      price: Number(verifiedListing?.price ?? body.price),
+      sellerId: verifiedListing?.sellerId || body.sellerId,
+      sellerName: verifiedListing?.sellerName || body.sellerName || "Seller",
+      buyerId: req.user.id,
+      buyerName: req.user.name || body.buyerName || "Buyer",
       buyerPhone: body.buyerPhone,
       shippingAddress: body.shippingAddress,
       paymentMethod: body.paymentMethod || "Cash on Delivery",
-      status: "pending", // pending | confirmed | delivered | cancelled
+      status: "pending",
       createdAt: new Date(),
     };
 
@@ -431,10 +563,12 @@ app.post("/api/orders", async (req, res) => {
   }
 });
 
-// 9. Get Orders by Buyer ID
-app.get("/api/orders/buyer/:buyerId", async (req, res) => {
+app.get("/api/orders/buyer/:buyerId", verifyAuth, async (req, res) => {
   try {
     const { buyerId } = req.params;
+    if (req.user.role !== "admin" && req.user.id !== buyerId) {
+      return res.status(403).json({ error: "Forbidden." });
+    }
     const orders = await db
       .collection("orders")
       .find({ buyerId })
@@ -447,10 +581,12 @@ app.get("/api/orders/buyer/:buyerId", async (req, res) => {
   }
 });
 
-// 9b. Get Orders by Seller ID (Received Orders)
-app.get("/api/orders/seller/:sellerId", async (req, res) => {
+app.get("/api/orders/seller/:sellerId", verifyAuth, async (req, res) => {
   try {
     const { sellerId } = req.params;
+    if (req.user.role !== "admin" && req.user.id !== sellerId) {
+      return res.status(403).json({ error: "Forbidden." });
+    }
     const orders = await db
       .collection("orders")
       .find({ sellerId })
@@ -463,12 +599,11 @@ app.get("/api/orders/seller/:sellerId", async (req, res) => {
   }
 });
 
-// 9c. Update Order Status (Seller only: pending | confirmed | delivered | cancelled)
-app.patch("/api/orders/:id", async (req, res) => {
+app.patch("/api/orders/:id", verifyAuth, async (req, res) => {
   try {
     const { id } = req.params;
-    const { status, sellerId } = req.body;
-    const allowedStatuses = ["pending", "confirmed", "delivered", "cancelled"];
+    const { status } = req.body;
+    const allowedStatuses = ["pending", "confirmed", "shipped", "delivered", "cancelled"];
 
     if (!allowedStatuses.includes(status)) {
       return res.status(400).json({ error: "Invalid order status." });
@@ -481,13 +616,13 @@ app.patch("/api/orders/:id", async (req, res) => {
       return res.status(404).json({ error: "Order not found." });
     }
 
-    if (sellerId && existingOrder.sellerId !== sellerId) {
+    if (req.user.role !== "admin" && existingOrder.sellerId !== req.user.id) {
       return res.status(403).json({
         error: "You can only update orders for your own listings.",
       });
     }
 
-    await db.collection("orders").updateOne(filter, { $set: { status } });
+    await db.collection("orders").updateOne(filter, { $set: { status, updatedAt: new Date() } });
     res.json({ success: true, status });
   } catch (err) {
     console.error("PATCH /api/orders error:", err);
@@ -495,12 +630,42 @@ app.patch("/api/orders/:id", async (req, res) => {
   }
 });
 
-// 9d. Cancel Order (Buyer only - only allowed if status is pending)
-app.patch("/api/orders/:id/cancel", async (req, res) => {
+app.patch("/api/orders/:id/status", verifyAuth, async (req, res) => {
   try {
     const { id } = req.params;
-    const { buyerId } = req.body;
+    const { status } = req.body;
+    const allowed = ["pending", "confirmed", "shipped", "delivered", "cancelled", "refunded"];
+    if (!allowed.includes(status)) {
+      return res.status(400).json({ error: "Invalid order status." });
+    }
 
+    const filter = ObjectId.isValid(id) ? { _id: new ObjectId(id) } : { _id: id };
+    const order = await db.collection("orders").findOne(filter);
+    if (!order) {
+      return res.status(404).json({ error: "Order not found." });
+    }
+
+    if (status === "shipped" && req.user.role !== "admin" && order.sellerId !== req.user.id) {
+      return res.status(403).json({ error: "Only the seller or admin can mark an order as shipped." });
+    }
+    if (status === "delivered" && req.user.role !== "admin" && order.buyerId !== req.user.id) {
+      return res.status(403).json({ error: "Only the buyer or admin can mark an order as delivered." });
+    }
+
+    await db.collection("orders").updateOne(filter, {
+      $set: { status, updatedAt: new Date() },
+    });
+
+    res.json({ success: true, status });
+  } catch (err) {
+    console.error("PATCH /api/orders/:id/status error:", err);
+    res.status(500).json({ error: "Failed to update order status." });
+  }
+});
+
+app.patch("/api/orders/:id/cancel", verifyAuth, async (req, res) => {
+  try {
+    const { id } = req.params;
     const filter = ObjectId.isValid(id) ? { _id: new ObjectId(id) } : { _id: id };
     const order = await db.collection("orders").findOne(filter);
 
@@ -508,7 +673,7 @@ app.patch("/api/orders/:id/cancel", async (req, res) => {
       return res.status(404).json({ error: "Order not found." });
     }
 
-    if (order.buyerId !== buyerId) {
+    if (req.user.role !== "admin" && order.buyerId !== req.user.id) {
       return res.status(403).json({ error: "You can only cancel your own orders." });
     }
 
@@ -520,7 +685,7 @@ app.patch("/api/orders/:id/cancel", async (req, res) => {
 
     await db
       .collection("orders")
-      .updateOne(filter, { $set: { status: "cancelled" } });
+      .updateOne(filter, { $set: { status: "cancelled", updatedAt: new Date() } });
 
     res.json({ success: true, status: "cancelled" });
   } catch (err) {
@@ -529,20 +694,15 @@ app.patch("/api/orders/:id/cancel", async (req, res) => {
   }
 });
 
-// 10. Toggle Wishlist (Add if not saved, Remove if already saved)
+// ================= WISHLIST =================
 app.post("/api/wishlist/toggle", async (req, res) => {
   try {
-    const { userId, listingId, title, price, image, location, condition } =
-      req.body;
+    const { userId, listingId, title, price, image, location, condition } = req.body;
     if (!userId || !listingId) {
-      return res
-        .status(400)
-        .json({ error: "userId and listingId are required" });
+      return res.status(400).json({ error: "userId and listingId are required" });
     }
 
-    const existing = await db
-      .collection("wishlists")
-      .findOne({ userId, listingId });
+    const existing = await db.collection("wishlists").findOne({ userId, listingId });
 
     if (existing) {
       await db.collection("wishlists").deleteOne({ _id: existing._id });
@@ -561,16 +721,13 @@ app.post("/api/wishlist/toggle", async (req, res) => {
     };
 
     await db.collection("wishlists").insertOne(newItem);
-    res
-      .status(201)
-      .json({ saved: true, message: "Saved to wishlist", item: newItem });
+    res.status(201).json({ saved: true, message: "Saved to wishlist", item: newItem });
   } catch (err) {
     console.error("POST /api/wishlist/toggle error:", err);
     res.status(500).json({ error: "Failed to update wishlist" });
   }
 });
 
-// 11. Get User Wishlist by userId
 app.get("/api/wishlist/:userId", async (req, res) => {
   try {
     const { userId } = req.params;
@@ -586,13 +743,10 @@ app.get("/api/wishlist/:userId", async (req, res) => {
   }
 });
 
-// 12. Check if a specific listing is in user's wishlist
 app.get("/api/wishlist/:userId/:listingId", async (req, res) => {
   try {
     const { userId, listingId } = req.params;
-    const existing = await db
-      .collection("wishlists")
-      .findOne({ userId, listingId });
+    const existing = await db.collection("wishlists").findOne({ userId, listingId });
     res.json({ saved: !!existing });
   } catch (err) {
     console.error("GET /api/wishlist/check error:", err);
@@ -600,13 +754,13 @@ app.get("/api/wishlist/:userId/:listingId", async (req, res) => {
   }
 });
 
-// 13. Apply to become a seller
-app.post("/api/seller/apply", async (req, res) => {
+// ================= SELLER APPLICATIONS & PROFILES =================
+app.post("/api/seller/apply", verifyAuth, async (req, res) => {
   try {
-    const { userId, userName, userEmail, shopName, phone, address, nid, bio } =
-      req.body;
+    const { shopName, phone, address, nid, bio } = req.body;
+    const userId = req.user.id;
 
-    if (!userId || !shopName || !phone || !address) {
+    if (!shopName || !phone || !address) {
       return res.status(400).json({
         error: "Shop name, phone, and address are required.",
       });
@@ -621,14 +775,14 @@ app.post("/api/seller/apply", async (req, res) => {
 
     const application = {
       userId,
-      userName: userName || "User",
-      userEmail: userEmail || "",
+      userName: req.user.name || "User",
+      userEmail: req.user.email || "",
       shopName: shopName.trim(),
       phone: phone.trim(),
       address: address.trim(),
       nid: nid?.trim() || "",
       bio: bio?.trim() || "",
-      status: "pending", // pending | approved | rejected
+      status: "pending",
       createdAt: new Date(),
     };
 
@@ -652,7 +806,6 @@ app.post("/api/seller/apply", async (req, res) => {
   }
 });
 
-// 14. Get seller application status by userId
 app.get("/api/seller/status/:userId", async (req, res) => {
   try {
     const { userId } = req.params;
@@ -671,7 +824,6 @@ app.get("/api/seller/status/:userId", async (req, res) => {
   }
 });
 
-// 15. Get Seller Profile by userId
 app.get("/api/seller/profile/:userId", async (req, res) => {
   try {
     const { userId } = req.params;
@@ -691,6 +843,7 @@ app.get("/api/seller/profile/:userId", async (req, res) => {
       phone: user?.phone || application?.phone || "",
       address: user?.address || application?.address || "",
       bio: user?.bio || application?.bio || "",
+      image: user?.image || "",
     });
   } catch (err) {
     console.error("GET /api/seller/profile error:", err);
@@ -698,24 +851,21 @@ app.get("/api/seller/profile/:userId", async (req, res) => {
   }
 });
 
-// 16. Update Seller Profile
-app.patch("/api/seller/profile/:userId", async (req, res) => {
+app.patch("/api/seller/profile/:userId", verifyAuth, verifyApprovedSeller, async (req, res) => {
   try {
     const { userId } = req.params;
-    const { name, shopName, phone, address, bio, userRole } = req.body;
-
-    if (userRole && userRole !== "seller" && userRole !== "admin") {
-      return res.status(403).json({
-        error: "Only sellers can update seller profile settings.",
-      });
+    if (req.user.role !== "admin" && req.user.id !== userId) {
+      return res.status(403).json({ error: "You can only update your own profile." });
     }
 
+    const { name, shopName, phone, address, bio, image } = req.body;
     const updateData = { updatedAt: new Date() };
     if (name !== undefined) updateData.name = name.trim();
     if (shopName !== undefined) updateData.shopName = shopName.trim();
     if (phone !== undefined) updateData.phone = phone.trim();
     if (address !== undefined) updateData.address = address.trim();
     if (bio !== undefined) updateData.bio = bio.trim();
+    if (image !== undefined) updateData.image = image.trim();
 
     const userFilter = ObjectId.isValid(userId)
       ? { _id: new ObjectId(userId) }
@@ -746,7 +896,7 @@ app.patch("/api/seller/profile/:userId", async (req, res) => {
   }
 });
 
-// 17. Get User (Buyer) Profile by userId
+// ================= USER PROFILE =================
 app.get("/api/user/profile/:userId", async (req, res) => {
   try {
     const { userId } = req.params;
@@ -768,12 +918,14 @@ app.get("/api/user/profile/:userId", async (req, res) => {
   }
 });
 
-// 18. Update User (Buyer/Admin) Profile
-app.patch("/api/user/profile/:userId", async (req, res) => {
+app.patch("/api/user/profile/:userId", verifyAuth, async (req, res) => {
   try {
     const { userId } = req.params;
-    const { name, phone, address, image } = req.body;
+    if (req.user.role !== "admin" && req.user.id !== userId) {
+      return res.status(403).json({ error: "You can only update your own profile." });
+    }
 
+    const { name, phone, address, image } = req.body;
     const updateData = { updatedAt: new Date() };
     if (typeof name === "string") updateData.name = name.trim();
     if (typeof phone === "string") updateData.phone = phone.trim();
@@ -803,8 +955,8 @@ app.patch("/api/user/profile/:userId", async (req, res) => {
   }
 });
 
-// 19. Admin: Get Dashboard Stats
-app.get("/api/admin/stats", async (req, res) => {
+// ================= ADMIN ROUTES =================
+app.get("/api/admin/stats", verifyAuth, verifyAdmin, async (_req, res) => {
   try {
     const [totalUsers, totalSellers, totalListings, totalOrders, pendingApps] =
       await Promise.all([
@@ -828,8 +980,7 @@ app.get("/api/admin/stats", async (req, res) => {
   }
 });
 
-// Challenge 4: Admin Analytics with MongoDB Aggregation Pipelines
-app.get("/api/admin/analytics", async (req, res) => {
+app.get("/api/admin/analytics", verifyAuth, verifyAdmin, async (_req, res) => {
   try {
     const [
       userRolesAgg,
@@ -839,36 +990,21 @@ app.get("/api/admin/analytics", async (req, res) => {
       monthlyTrendsAgg,
       sellerAppsAgg,
     ] = await Promise.all([
-      // 1. User counts grouped by role
       db
         .collection("user")
         .aggregate([
-          {
-            $group: {
-              _id: { $ifNull: ["$role", "user"] },
-              count: { $sum: 1 },
-            },
-          },
+          { $group: { _id: { $ifNull: ["$role", "user"] }, count: { $sum: 1 } } },
           { $sort: { count: -1 } },
         ])
         .toArray(),
-
-      // 2. Listing status distribution (active, pending, sold, rejected)
       db
         .collection("listings")
         .aggregate([
           { $match: { status: { $ne: "deleted" } } },
-          {
-            $group: {
-              _id: { $ifNull: ["$status", "active"] },
-              count: { $sum: 1 },
-            },
-          },
+          { $group: { _id: { $ifNull: ["$status", "active"] }, count: { $sum: 1 } } },
           { $sort: { count: -1 } },
         ])
         .toArray(),
-
-      // 3. Most popular categories by listing count
       db
         .collection("listings")
         .aggregate([
@@ -881,17 +1017,9 @@ app.get("/api/admin/analytics", async (req, res) => {
           },
           { $sort: { count: -1 } },
           { $limit: 6 },
-          {
-            $project: {
-              _id: 0,
-              category: "$_id",
-              count: 1,
-            },
-          },
+          { $project: { _id: 0, category: "$_id", count: 1 } },
         ])
         .toArray(),
-
-      // 4. Total Orders & Revenue (excluding cancelled orders)
       db
         .collection("orders")
         .aggregate([
@@ -909,16 +1037,12 @@ app.get("/api/admin/analytics", async (req, res) => {
                 },
               },
               deliveredOrders: {
-                $sum: {
-                  $cond: [{ $eq: ["$status", "delivered"] }, 1, 0],
-                },
+                $sum: { $cond: [{ $eq: ["$status", "delivered"] }, 1, 0] },
               },
             },
           },
         ])
         .toArray(),
-
-      // 5. Monthly order & revenue trends
       db
         .collection("orders")
         .aggregate([
@@ -944,17 +1068,10 @@ app.get("/api/admin/analytics", async (req, res) => {
           { $limit: 6 },
         ])
         .toArray(),
-
-      // 6. Seller applications breakdown
       db
         .collection("sellerApplications")
         .aggregate([
-          {
-            $group: {
-              _id: { $ifNull: ["$status", "pending"] },
-              count: { $sum: 1 },
-            },
-          },
+          { $group: { _id: { $ifNull: ["$status", "pending"] }, count: { $sum: 1 } } },
         ])
         .toArray(),
     ]);
@@ -1005,8 +1122,7 @@ app.get("/api/admin/analytics", async (req, res) => {
   }
 });
 
-// 20. Admin: Get all Seller Applications
-app.get("/api/admin/seller-applications", async (req, res) => {
+app.get("/api/admin/seller-applications", verifyAuth, verifyAdmin, async (_req, res) => {
   try {
     const apps = await db
       .collection("sellerApplications")
@@ -1020,15 +1136,10 @@ app.get("/api/admin/seller-applications", async (req, res) => {
   }
 });
 
-// 21. Admin: Approve or Reject Seller Application
-app.patch("/api/admin/seller-applications/:id", async (req, res) => {
+app.patch("/api/admin/seller-applications/:id", verifyAuth, verifyAdmin, async (req, res) => {
   try {
     const { id } = req.params;
-    const { status, userRole } = req.body;
-
-    if (userRole && userRole !== "admin") {
-      return res.status(403).json({ error: "Admin access required." });
-    }
+    const { status } = req.body;
 
     if (!["approved", "rejected"].includes(status)) {
       return res.status(400).json({ error: "Invalid status." });
@@ -1073,8 +1184,7 @@ app.patch("/api/admin/seller-applications/:id", async (req, res) => {
   }
 });
 
-// 22. Admin: Get all Users
-app.get("/api/admin/users", async (req, res) => {
+app.get("/api/admin/users", verifyAuth, verifyAdmin, async (_req, res) => {
   try {
     const users = await db
       .collection("user")
@@ -1088,15 +1198,10 @@ app.get("/api/admin/users", async (req, res) => {
   }
 });
 
-// 23. Admin: Update User Role (user | seller)
-app.patch("/api/admin/users/:userId/role", async (req, res) => {
+app.patch("/api/admin/users/:userId/role", verifyAuth, verifyAdmin, async (req, res) => {
   try {
     const { userId } = req.params;
-    const { role, adminRole } = req.body;
-
-    if (adminRole && adminRole !== "admin") {
-      return res.status(403).json({ error: "Admin access required." });
-    }
+    const { role } = req.body;
 
     if (!["user", "seller", "admin"].includes(role)) {
       return res.status(400).json({ error: "Invalid role." });
@@ -1114,15 +1219,10 @@ app.patch("/api/admin/users/:userId/role", async (req, res) => {
   }
 });
 
-// 24. Admin: Block or Unblock a User/Seller
-app.patch("/api/admin/users/:userId/block", async (req, res) => {
+app.patch("/api/admin/users/:userId/block", verifyAuth, verifyAdmin, async (req, res) => {
   try {
     const { userId } = req.params;
-    const { isBlocked, adminRole } = req.body;
-
-    if (adminRole && adminRole !== "admin") {
-      return res.status(403).json({ error: "Admin access required." });
-    }
+    const { isBlocked } = req.body;
 
     const userFilter = ObjectId.isValid(userId)
       ? { _id: new ObjectId(userId) }
@@ -1147,9 +1247,7 @@ app.patch("/api/admin/users/:userId/block", async (req, res) => {
     res.json({
       success: true,
       isBlocked: Boolean(isBlocked),
-      message: isBlocked
-        ? "User has been blocked."
-        : "User has been unblocked.",
+      message: isBlocked ? "User has been blocked." : "User has been unblocked.",
     });
   } catch (err) {
     console.error("PATCH /api/admin/users/:userId/block error:", err);
@@ -1157,8 +1255,7 @@ app.patch("/api/admin/users/:userId/block", async (req, res) => {
   }
 });
 
-// 25. Admin: Get all Orders
-app.get("/api/admin/orders", async (_req, res) => {
+app.get("/api/admin/orders", verifyAuth, verifyAdmin, async (_req, res) => {
   try {
     const orders = await db
       .collection("orders")
@@ -1172,16 +1269,11 @@ app.get("/api/admin/orders", async (_req, res) => {
   }
 });
 
-// 26. Admin: Update or Cancel any Order
-app.patch("/api/admin/orders/:id/status", async (req, res) => {
+app.patch("/api/admin/orders/:id/status", verifyAuth, verifyAdmin, async (req, res) => {
   try {
     const { id } = req.params;
-    const { status, adminRole } = req.body;
-    const allowedStatuses = ["pending", "confirmed", "delivered", "cancelled"];
-
-    if (adminRole && adminRole !== "admin") {
-      return res.status(403).json({ error: "Admin access required." });
-    }
+    const { status } = req.body;
+    const allowedStatuses = ["pending", "confirmed", "shipped", "delivered", "cancelled"];
 
     if (!allowedStatuses.includes(status)) {
       return res.status(400).json({ error: "Invalid order status." });
@@ -1205,14 +1297,9 @@ app.patch("/api/admin/orders/:id/status", async (req, res) => {
   }
 });
 
-// 27. Admin: Create Category
-app.post("/api/admin/categories", async (req, res) => {
+app.post("/api/admin/categories", verifyAuth, verifyAdmin, async (req, res) => {
   try {
-    const { name, slug, icon, image, description, adminRole } = req.body;
-
-    if (adminRole && adminRole !== "admin") {
-      return res.status(403).json({ error: "Admin access required." });
-    }
+    const { name, slug, icon, image, description } = req.body;
 
     if (!name || !name.trim()) {
       return res.status(400).json({ error: "Category name is required." });
@@ -1250,15 +1337,10 @@ app.post("/api/admin/categories", async (req, res) => {
   }
 });
 
-// 28. Admin: Update Category
-app.patch("/api/admin/categories/:id", async (req, res) => {
+app.patch("/api/admin/categories/:id", verifyAuth, verifyAdmin, async (req, res) => {
   try {
     const { id } = req.params;
-    const { name, slug, icon, image, description, adminRole } = req.body;
-
-    if (adminRole && adminRole !== "admin") {
-      return res.status(403).json({ error: "Admin access required." });
-    }
+    const { name, slug, icon, image, description } = req.body;
 
     const filter = ObjectId.isValid(id) ? { _id: new ObjectId(id) } : { _id: id };
     const existing = await db.collection("categories").findOne(filter);
@@ -1287,8 +1369,7 @@ app.patch("/api/admin/categories/:id", async (req, res) => {
   }
 });
 
-// 29. Admin: Delete Category
-app.delete("/api/admin/categories/:id", async (req, res) => {
+app.delete("/api/admin/categories/:id", verifyAuth, verifyAdmin, async (req, res) => {
   try {
     const { id } = req.params;
     const filter = ObjectId.isValid(id) ? { _id: new ObjectId(id) } : { _id: id };
@@ -1305,41 +1386,60 @@ app.delete("/api/admin/categories/:id", async (req, res) => {
   }
 });
 
-async function start() {
-  await connectDB();
-  app.listen(PORT, () => {
-    console.log(`🚀 Server running at http://localhost:${PORT}`);
-  });
-}
+app.patch("/api/admin/listings/:id/status", verifyAuth, verifyAdmin, async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { status, isFeatured } = req.body;
+    const filter = ObjectId.isValid(id) ? { _id: new ObjectId(id) } : { _id: id };
 
+    const update = { updatedAt: new Date() };
+    if (status && ["pending", "approved", "active", "rejected", "sold"].includes(status)) {
+      update.status = status;
+    }
+    if (typeof isFeatured === "boolean") {
+      update.isFeatured = isFeatured;
+    }
+
+    const result = await db.collection("listings").updateOne(filter, { $set: update });
+    if (result.matchedCount === 0) {
+      return res.status(404).json({ error: "Listing not found." });
+    }
+    res.json({ success: true, update });
+  } catch (err) {
+    console.error("PATCH /api/admin/listings/:id/status error:", err);
+    res.status(500).json({ error: "Failed to update listing." });
+  }
+});
+
+app.get("/api/admin/transactions", verifyAuth, verifyAdmin, async (_req, res) => {
+  try {
+    const transactions = await db
+      .collection("payments")
+      .find({})
+      .sort({ createdAt: -1 })
+      .toArray();
+    res.json(transactions);
+  } catch (err) {
+    console.error("GET /api/admin/transactions error:", err);
+    res.status(500).json({ error: "Failed to load transactions." });
+  }
+});
 
 // ================= REVIEWS SYSTEM =================
-
-// 1. Submit a review (Buyer only, delivered order only, once per order)
-app.post("/api/reviews", async (req, res) => {
+app.post("/api/reviews", verifyAuth, async (req, res) => {
   try {
-    const { orderId, reviewerId, reviewerName, rating, comment } = req.body;
+    const { orderId, rating, comment } = req.body;
+    const reviewerId = req.user.id;
 
-    if (!orderId || !reviewerId || !rating) {
-      return res
-        .status(400)
-        .json({ error: "orderId, reviewerId, and rating are required." });
+    if (!orderId || !rating) {
+      return res.status(400).json({ error: "orderId and rating are required." });
     }
 
     const numericRating = Number(rating);
     if (Number.isNaN(numericRating) || numericRating < 1 || numericRating > 5) {
-      return res
-        .status(400)
-        .json({ error: "Rating must be between 1 and 5." });
+      return res.status(400).json({ error: "Rating must be between 1 and 5." });
     }
 
-    if (await isUserBlocked(reviewerId)) {
-      return res
-        .status(403)
-        .json({ error: "Your account has been blocked by admin." });
-    }
-
-    // Verify order exists, belongs to reviewer, and is delivered
     const orderFilter = ObjectId.isValid(orderId)
       ? { _id: new ObjectId(orderId) }
       : { _id: orderId };
@@ -1350,26 +1450,19 @@ app.post("/api/reviews", async (req, res) => {
     }
 
     if (order.buyerId !== reviewerId) {
-      return res
-        .status(403)
-        .json({ error: "You can only review your own orders." });
+      return res.status(403).json({ error: "You can only review your own orders." });
     }
 
     if (order.status !== "delivered") {
-      return res
-        .status(400)
-        .json({ error: "You can only review delivered orders." });
+      return res.status(400).json({ error: "You can only review delivered orders." });
     }
 
-    // Prevent duplicate reviews for the same order
     const existingReview = await db
       .collection("reviews")
       .findOne({ orderId: String(orderId) });
 
     if (existingReview) {
-      return res
-        .status(409)
-        .json({ error: "You have already reviewed this order." });
+      return res.status(409).json({ error: "You have already reviewed this order." });
     }
 
     const newReview = {
@@ -1379,7 +1472,7 @@ app.post("/api/reviews", async (req, res) => {
       sellerId: order.sellerId,
       sellerName: order.sellerName || "Seller",
       reviewerId,
-      reviewerName: reviewerName || order.buyerName || "Buyer",
+      reviewerName: req.user.name || order.buyerName || "Buyer",
       rating: numericRating,
       comment: (comment || "").trim(),
       createdAt: new Date(),
@@ -1393,7 +1486,6 @@ app.post("/api/reviews", async (req, res) => {
   }
 });
 
-// 2. Get reviews by reviewer (User Dashboard -> My Reviews)
 app.get("/api/reviews/user/:userId", async (req, res) => {
   try {
     const { userId } = req.params;
@@ -1409,7 +1501,6 @@ app.get("/api/reviews/user/:userId", async (req, res) => {
   }
 });
 
-// 3. Get reviews for a listing (Public Listing Details page)
 app.get("/api/reviews/listing/:listingId", async (req, res) => {
   try {
     const { listingId } = req.params;
@@ -1425,8 +1516,7 @@ app.get("/api/reviews/listing/:listingId", async (req, res) => {
   }
 });
 
-// 4. Admin: Get all reviews
-app.get("/api/admin/reviews", async (_req, res) => {
+app.get("/api/admin/reviews", verifyAuth, verifyAdmin, async (_req, res) => {
   try {
     const reviews = await db
       .collection("reviews")
@@ -1440,8 +1530,7 @@ app.get("/api/admin/reviews", async (_req, res) => {
   }
 });
 
-// 5. Admin: Delete a review
-app.delete("/api/admin/reviews/:id", async (req, res) => {
+app.delete("/api/admin/reviews/:id", verifyAuth, verifyAdmin, async (req, res) => {
   try {
     const { id } = req.params;
     const filter = ObjectId.isValid(id) ? { _id: new ObjectId(id) } : { _id: id };
@@ -1458,122 +1547,16 @@ app.delete("/api/admin/reviews/:id", async (req, res) => {
   }
 });
 
-// ================= CHALLENGE 3: AUTH & RBAC MIDDLEWARE =================
-// Supports BetterAuth session cookie / Authorization Bearer token
-// and verifies real role & sellerStatus directly from MongoDB `user` / `users` collection.
-
-const getUserCollection = () => db.collection("user"); // BetterAuth default collection
-
-const verifyAuth = async (req, res, next) => {
+// ================= SSLCOMMERZ + PAYMENTS COLLECTION =================
+app.post("/api/payments/sslcommerz/init", verifyAuth, async (req, res) => {
   try {
-    // 1. Extract token from Authorization header or BetterAuth cookie
-    const authHeader = req.headers.authorization || "";
-    const bearerToken = authHeader.startsWith("Bearer ")
-      ? authHeader.slice(7).trim()
-      : null;
+    const { listingId, buyerPhone, shippingAddress } = req.body;
+    const buyerId = req.user.id;
 
-    // 2. Fallback: look up BetterAuth session token in MongoDB `session` collection
-    let sessionDoc = null;
-    if (bearerToken) {
-      sessionDoc = await db.collection("session").findOne({ token: bearerToken });
-    }
-
-    // Also accept raw cookie if frontend sends credentials: "include"
-    if (!sessionDoc && req.headers.cookie) {
-      const match = req.headers.cookie.match(/better-auth\.session_token=([^;]+)/);
-      if (match?.[1]) {
-        const rawToken = decodeURIComponent(match[1]).split(".")[0];
-        sessionDoc = await db.collection("session").findOne({ token: rawToken });
-      }
-    }
-
-    let userId = sessionDoc?.userId ? String(sessionDoc.userId) : null;
-
-    // Transitional fallback header for testing if cookie isn't forwarded across localhost ports
-    if (!userId && req.headers["x-user-id"]) {
-      userId = String(req.headers["x-user-id"]);
-    }
-
-    if (!userId) {
-      return res.status(401).json({ error: "Unauthorized: Please login first." });
-    }
-
-    // Fetch real user record from DB (never trust role from req.body)
-    const userFilter = ObjectId.isValid(userId)
-      ? { $or: [{ _id: new ObjectId(userId) }, { id: userId }] }
-      : { $or: [{ _id: userId }, { id: userId }] };
-
-    const user = await getUserCollection().findOne(userFilter);
-    if (!user) {
-      return res.status(401).json({ error: "Unauthorized: User not found." });
-    }
-
-    if (user.isBlocked || user.isBanned) {
-      return res.status(403).json({ error: "Your account has been suspended by admin." });
-    }
-
-    req.user = {
-      id: String(user.id || user._id),
-      name: user.name || "User",
-      email: user.email || "",
-      role: user.role || "user",
-      sellerStatus: user.sellerStatus || "none",
-    };
-
-    next();
-  } catch (err) {
-    console.error("verifyAuth error:", err);
-    res.status(401).json({ error: "Unauthorized: Invalid session." });
-  }
-};
-
-const verifyAdmin = (req, res, next) => {
-  if (!req.user || req.user.role !== "admin") {
-    return res.status(403).json({ error: "Forbidden: Admin access only." });
-  }
-  next();
-};
-
-const verifyApprovedSeller = (req, res, next) => {
-  if (!req.user) {
-    return res.status(401).json({ error: "Unauthorized." });
-  }
-  if (req.user.role === "admin") return next();
-  if (req.user.role !== "seller" || req.user.sellerStatus !== "approved") {
-    return res.status(403).json({
-      error: "Forbidden: Only approved sellers can perform this action.",
-    });
-  }
-  next();
-};
-
-
-
-
-
-// ================= SSLCOMMERZ + PAYMENTS COLLECTION (SECURED) =================
-
-// 1. Initiate Payment (DB Price Lookup + Duplicate Guard + Pending Payment Record)
-app.post("/api/payments/sslcommerz/init", async (req, res) => {
-  try {
-    const {
-      listingId,
-      buyerId,
-      buyerName,
-      buyerEmail,
-      buyerPhone,
-      shippingAddress,
-    } = req.body;
-
-    if (!listingId || !buyerId || !shippingAddress) {
+    if (!listingId || !shippingAddress) {
       return res.status(400).json({ error: "Missing required order fields." });
     }
 
-    if (await isUserBlocked(buyerId)) {
-      return res.status(403).json({ error: "Your account has been blocked by admin." });
-    }
-
-    // Fetch real listing from DB (NEVER trust frontend-supplied price!)
     const listingFilter = ObjectId.isValid(listingId)
       ? { _id: new ObjectId(listingId) }
       : { _id: listingId };
@@ -1595,7 +1578,6 @@ app.post("/api/payments/sslcommerz/init", async (req, res) => {
     const clientUrl = process.env.CLIENT_URL || "http://localhost:3000";
     const serverUrl = process.env.SERVER_URL || `http://localhost:${PORT}`;
 
-    // Save pending order
     const newOrder = {
       listingId: String(listing._id),
       listingTitle: listing.title || "Bechedaw Product",
@@ -1604,8 +1586,8 @@ app.post("/api/payments/sslcommerz/init", async (req, res) => {
       sellerId: String(listing.sellerId || ""),
       sellerName: listing.sellerName || "Seller",
       buyerId: String(buyerId),
-      buyerName: buyerName || "Buyer",
-      buyerEmail: buyerEmail || "customer@example.com",
+      buyerName: req.user.name || "Buyer",
+      buyerEmail: req.user.email || "customer@example.com",
       buyerPhone: buyerPhone || "01700000000",
       shippingAddress: shippingAddress.trim(),
       paymentMethod: "SSLCommerz",
@@ -1618,12 +1600,11 @@ app.post("/api/payments/sslcommerz/init", async (req, res) => {
 
     const orderResult = await db.collection("orders").insertOne(newOrder);
 
-    // Save pending transaction record in dedicated `payments` collection
     await db.collection("payments").insertOne({
       orderId: String(orderResult.insertedId),
       transactionId: tranId,
       buyerId: String(buyerId),
-      buyerName: buyerName || "Buyer",
+      buyerName: req.user.name || "Buyer",
       sellerId: String(listing.sellerId || ""),
       sellerName: listing.sellerName || "Seller",
       listingTitle: listing.title || "Product",
@@ -1646,13 +1627,13 @@ app.post("/api/payments/sslcommerz/init", async (req, res) => {
       product_name: listing.title || "Pre-owned Product",
       product_category: listing.category || "Marketplace",
       product_profile: "general",
-      cus_name: buyerName || "Buyer",
-      cus_email: buyerEmail || "customer@example.com",
+      cus_name: req.user.name || "Buyer",
+      cus_email: req.user.email || "customer@example.com",
       cus_add1: shippingAddress,
       cus_city: "Dhaka",
       cus_country: "Bangladesh",
       cus_phone: buyerPhone || "01700000000",
-      ship_name: buyerName || "Buyer",
+      ship_name: req.user.name || "Buyer",
       ship_add1: shippingAddress,
       ship_city: "Dhaka",
       ship_postcode: 1200,
@@ -1672,7 +1653,6 @@ app.post("/api/payments/sslcommerz/init", async (req, res) => {
   }
 });
 
-// 2. Payment Success Callback (Updates `orders`, `payments`, and `listings`)
 app.post("/api/payments/sslcommerz/success/:tranId", async (req, res) => {
   const { tranId } = req.params;
   const clientUrl = process.env.CLIENT_URL || "http://localhost:3000";
@@ -1704,7 +1684,6 @@ app.post("/api/payments/sslcommerz/success/:tranId", async (req, res) => {
   }
 });
 
-// 3. Payment Fail & Cancel Callbacks
 app.post("/api/payments/sslcommerz/fail/:tranId", async (req, res) => {
   const { tranId } = req.params;
   const clientUrl = process.env.CLIENT_URL || "http://localhost:3000";
@@ -1733,81 +1712,43 @@ app.post("/api/payments/sslcommerz/cancel/:tranId", async (req, res) => {
   res.redirect(`${clientUrl}/payment/fail?tranId=${tranId}&cancelled=true`);
 });
 
-// 4. Admin: Get All Payment Transactions
-app.get("/api/admin/transactions", verifyAuth, verifyAdmin, async (_req, res) => {
+
+// Kono specific seller-er shob authentic reviews + average rating
+app.get("/api/reviews/seller/:sellerId", async (req, res) => {
   try {
-    const transactions = await db
-      .collection("payments")
-      .find({})
+    const sellerId = req.params.sellerId;
+    const reviews = await db
+      .collection("reviews")
+      .find({ sellerId })
       .sort({ createdAt: -1 })
       .toArray();
-    res.json(transactions);
+
+    const avgRating =
+      reviews.length > 0
+        ? Number(
+            (
+              reviews.reduce((sum, r) => sum + Number(r.rating || 0), 0) /
+              reviews.length
+            ).toFixed(1)
+          )
+        : 0;
+
+    res.json({ reviews, avgRating, totalReviews: reviews.length });
   } catch (err) {
-    console.error("GET /api/admin/transactions error:", err);
-    res.status(500).json({ error: "Failed to load transactions." });
+    console.error("GET /api/reviews/seller error:", err);
+    res.status(500).json({ error: "Failed to load seller reviews" });
   }
 });
 
-// ================= ADMIN LISTING APPROVAL & FEATURE =================
-app.patch("/api/admin/listings/:id/status", verifyAuth, verifyAdmin, async (req, res) => {
-  try {
-    const { id } = req.params;
-    const { status, isFeatured } = req.body;
-    const filter = ObjectId.isValid(id) ? { _id: new ObjectId(id) } : { _id: id };
 
-    const update = { updatedAt: new Date() };
-    if (status && ["pending", "approved", "active", "rejected", "sold"].includes(status)) {
-      update.status = status;
-    }
-    if (typeof isFeatured === "boolean") {
-      update.isFeatured = isFeatured;
-    }
 
-    const result = await db.collection("listings").updateOne(filter, { $set: update });
-    if (result.matchedCount === 0) {
-      return res.status(404).json({ error: "Listing not found." });
-    }
-    res.json({ success: true, update });
-  } catch (err) {
-    console.error("PATCH /api/admin/listings/:id/status error:", err);
-    res.status(500).json({ error: "Failed to update listing." });
-  }
-});
-
-// ================= ORDER STATUS FLOW (SHIPPED / DELIVERED) =================
-app.patch("/api/orders/:id/status", verifyAuth, async (req, res) => {
-  try {
-    const { id } = req.params;
-    const { status } = req.body;
-    const allowed = ["pending", "confirmed", "shipped", "delivered", "cancelled", "refunded"];
-    if (!allowed.includes(status)) {
-      return res.status(400).json({ error: "Invalid order status." });
-    }
-
-    const filter = ObjectId.isValid(id) ? { _id: new ObjectId(id) } : { _id: id };
-    const order = await db.collection("orders").findOne(filter);
-    if (!order) {
-      return res.status(404).json({ error: "Order not found." });
-    }
-
-    // Only buyer can mark delivered; seller/admin can mark shipped
-    if (status === "shipped" && req.user.role !== "admin" && order.sellerId !== req.user.id) {
-      return res.status(403).json({ error: "Only the seller or admin can mark an order as shipped." });
-    }
-    if (status === "delivered" && req.user.role !== "admin" && order.buyerId !== req.user.id) {
-      return res.status(403).json({ error: "Only the buyer or admin can mark an order as delivered." });
-    }
-
-    await db.collection("orders").updateOne(filter, {
-      $set: { status, updatedAt: new Date() },
-    });
-
-    res.json({ success: true, status });
-  } catch (err) {
-    console.error("PATCH /api/orders/:id/status error:", err);
-    res.status(500).json({ error: "Failed to update order status." });
-  }
-});
+// ================= START SERVER =================
+async function start() {
+  await connectDB();
+  app.listen(PORT, () => {
+    console.log(`🚀 Server running at http://localhost:${PORT}`);
+  });
+}
 
 
 
