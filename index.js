@@ -212,7 +212,7 @@ function verifyApprovedSeller(req, res, next) {
 
 // ================= HEALTH CHECK =================
 app.get("/", (_req, res) => {
-  res.json({ status: "ok", message: "Bechedaw API running" });
+  res.json({ status: "ok", message: "LoopMart API running" });
 });
 
 // ================= CHALLENGE 1: AI ASSISTANT =================
@@ -248,7 +248,7 @@ app.post("/api/ai/chat", async (req, res) => {
     ]);
 
     const systemPrompt = `
-You are "Maya", a helpful, friendly AI shopping assistant for Bechedaw.com (a community buy & sell marketplace for pre-owned goods in Bangladesh).
+You are "Maya", a helpful, friendly AI shopping assistant for LoopMart.com (a community buy & sell marketplace for pre-owned goods in Bangladesh).
 
 RULES:
 - Recommend ONLY listings from the REAL PLATFORM DATA below. Never invent listings, prices, or availability.
@@ -408,11 +408,16 @@ app.get("/api/listings/:id", async (req, res) => {
   try {
     const { id } = req.params;
     const filter = ObjectId.isValid(id) ? { _id: new ObjectId(id) } : { _id: id };
+
     const listing = await db.collection("listings").findOne(filter);
     if (!listing) {
       return res.status(404).json({ error: "Listing not found" });
     }
-    res.json(listing);
+
+    // Increment view count by 1 in MongoDB
+    await db.collection("listings").updateOne(filter, { $inc: { views: 1 } });
+
+    res.json({ ...listing, views: (listing.views || 0) + 1 });
   } catch (err) {
     res.status(500).json({ error: "Failed to fetch listing" });
   }
@@ -1580,7 +1585,7 @@ app.post("/api/payments/sslcommerz/init", verifyAuth, async (req, res) => {
 
     const newOrder = {
       listingId: String(listing._id),
-      listingTitle: listing.title || "Bechedaw Product",
+      listingTitle: listing.title || "LoopMart Product",
       listingImage: listing.images?.[0] || "",
       price: verifiedAmount,
       sellerId: String(listing.sellerId || ""),
