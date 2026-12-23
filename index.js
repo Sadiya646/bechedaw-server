@@ -29,6 +29,17 @@ app.use(
   })
 );
 
+// Ensure MongoDB is connected on every request (for Vercel serverless cold starts)
+app.use(async (_req, _res, next) => {
+  try {
+    await connectDB();
+    next();
+  } catch (err) {
+    console.error("DB connection middleware error:", err);
+    next(err);
+  }
+});
+
 // Block login if user account is marked isBlocked: true
 app.post("/api/auth/sign-in/email", express.json(), async (req, res, next) => {
   try {
@@ -55,7 +66,10 @@ app.all("/api/auth/*splat", toNodeHandler(auth));
 app.use(express.json());
 
 // ================= CHALLENGE 3: JWT & RBAC MIDDLEWARE =================
-const SERVER_URL = process.env.BASE_URL || `http://localhost:${PORT}`;
+const SERVER_URL =
+  process.env.BASE_URL ||
+  process.env.BETTER_AUTH_URL ||
+  `http://localhost:${PORT}`;
 const JWKS = createRemoteJWKSet(new URL(`${SERVER_URL}/api/auth/jwks`));
 
 const getUserCollection = () => db.collection("user");
@@ -232,7 +246,7 @@ app.post("/api/ai/chat", async (req, res) => {
     const [listings, categories] = await Promise.all([
       db
         .collection("listings")
-        .find({ status: { $ne: "deleted" } })
+        .find({ status: { $in: ["approved", "active"] } })
         .project({
           title: 1,
           price: 1,
@@ -288,7 +302,7 @@ app.get("/api/categories", async (_req, res) => {
       db
         .collection("listings")
         .aggregate([
-          { $match: { status: { $ne: "deleted" } } },
+          { $match: { status: { $in: ["approved", "active"] } } },
           {
             $group: {
               _id: { $toLower: { $ifNull: ["$category", ""] } },
@@ -337,9 +351,13 @@ app.get("/api/listings", async (req, res) => {
       sort = "newest",
       page = 1,
       limit = 6,
+      includeAll = "false",
     } = req.query;
 
-    const query = { status: { $ne: "deleted" } };
+    const query =
+      includeAll === "true"
+        ? { status: { $ne: "deleted" } }
+        : { status: { $in: ["approved", "active"] } };
 
     if (search.trim()) {
       query.$or = [
@@ -436,7 +454,7 @@ app.post("/api/listings", verifyAuth, verifyApprovedSeller, async (req, res) => 
       images: body.images || [],
       sellerId: req.user.id,
       sellerName: req.user.name || body.sellerName || "Seller",
-      status: "active",
+      status: req.user.role === "admin" ? "approved" : "pending",
       createdAt: new Date(),
     };
 
@@ -525,19 +543,13 @@ app.post("/api/orders", verifyAuth, async (req, res) => {
       return res.status(400).json({ error: "Missing required fields" });
     }
 
-    if (req.user.role === "seller") {
-      return res.status(403).json({
-        error: "Seller accounts are not allowed to purchase products.",
-      });
-    }
-
     let verifiedListing = null;
     if (ObjectId.isValid(body.listingId)) {
       verifiedListing = await db
         .collection("listings")
         .findOne({ _id: new ObjectId(body.listingId) });
 
-      if (verifiedListing && verifiedListing.sellerId === req.user.id) {
+      if (verifiedListing && String(verifiedListing.sellerId) === req.user.id) {
         return res.status(403).json({
           error: "You cannot buy your own listing.",
         });
@@ -655,6 +667,11 @@ app.patch("/api/orders/:id/status", verifyAuth, async (req, res) => {
     }
     if (status === "delivered" && req.user.role !== "admin" && order.buyerId !== req.user.id) {
       return res.status(403).json({ error: "Only the buyer or admin can mark an order as delivered." });
+    }
+    if (status === "delivered" && order.status !== "shipped") {
+      return res.status(400).json({
+        error: "Order must be shipped by the seller before it can be marked as delivered.",
+      });
     }
 
     await db.collection("orders").updateOne(filter, {
@@ -1129,12 +1146,38 @@ app.get("/api/admin/analytics", verifyAuth, verifyAdmin, async (_req, res) => {
 
 app.get("/api/admin/seller-applications", verifyAuth, verifyAdmin, async (_req, res) => {
   try {
-    const apps = await db
-      .collection("sellerApplications")
-      .find({})
-      .sort({ createdAt: -1 })
-      .toArray();
-    res.json(apps);
+    const [apps, pendingSellerUsers] = await Promise.all([
+      db.collection("sellerApplications").find({}).sort({ createdAt: -1 }).toArray(),
+      db
+        .collection("user")
+        .find({
+          role: "seller",
+          sellerStatus: { $nin: ["approved", "rejected"] },
+        })
+        .sort({ createdAt: -1 })
+        .toArray(),
+    ]);
+
+    const existingUserIds = new Set(apps.map((a) => String(a.userId)));
+
+    const directPendingSellers = pendingSellerUsers
+      .filter((u) => !existingUserIds.has(String(u.id || u._id)))
+      .map((u) => ({
+        _id: `user_${u.id || u._id}`,
+        userId: String(u.id || u._id),
+        userName: u.name || "Seller",
+        userEmail: u.email || "",
+        businessName: u.shopName || u.name || "Direct Registered Seller",
+        businessDescription:
+          u.bio || `Registered directly as a seller from ${u.location || "Bangladesh"}.`,
+        shopName: u.shopName || u.name || "",
+        phone: u.phone || "",
+        address: u.address || u.location || "",
+        status: "pending",
+        createdAt: u.createdAt || new Date(),
+      }));
+
+    res.json([...directPendingSellers, ...apps]);
   } catch (err) {
     console.error("GET /api/admin/seller-applications error:", err);
     res.status(500).json({ error: "Failed to load seller applications." });
@@ -1148,6 +1191,26 @@ app.patch("/api/admin/seller-applications/:id", verifyAuth, verifyAdmin, async (
 
     if (!["approved", "rejected"].includes(status)) {
       return res.status(400).json({ error: "Invalid status." });
+    }
+
+    if (String(id).startsWith("user_")) {
+      const userId = String(id).replace("user_", "");
+      const userFilter = ObjectId.isValid(userId)
+        ? { _id: new ObjectId(userId) }
+        : { id: userId };
+
+      const result = await db.collection("user").updateOne(userFilter, {
+        $set: {
+          role: "seller",
+          sellerStatus: status,
+          updatedAt: new Date(),
+        },
+      });
+
+      if (result.matchedCount === 0) {
+        return res.status(404).json({ error: "Seller user not found." });
+      }
+      return res.json({ success: true, status });
     }
 
     const filter = ObjectId.isValid(id) ? { _id: new ObjectId(id) } : { _id: id };
@@ -1379,11 +1442,29 @@ app.delete("/api/admin/categories/:id", verifyAuth, verifyAdmin, async (req, res
     const { id } = req.params;
     const filter = ObjectId.isValid(id) ? { _id: new ObjectId(id) } : { _id: id };
 
-    const result = await db.collection("categories").deleteOne(filter);
-    if (result.deletedCount === 0) {
+    const category = await db.collection("categories").findOne(filter);
+    if (!category) {
       return res.status(404).json({ error: "Category not found." });
     }
 
+    // Prevent deletion if any non-deleted listing is attached (by slug, name, or id)
+    const keys = [category.slug, category.name, String(category._id)].filter(Boolean);
+    const attachedCount = await db.collection("listings").countDocuments({
+      status: { $ne: "deleted" },
+      category: {
+        $in: keys.map(
+          (k) => new RegExp(`^${k.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`, "i")
+        ),
+      },
+    });
+
+    if (attachedCount > 0) {
+      return res.status(409).json({
+        error: `Cannot delete "${category.name}" because ${attachedCount} listing(s) are attached to it.`,
+      });
+    }
+
+    await db.collection("categories").deleteOne(filter);
     res.json({ success: true, message: "Category deleted." });
   } catch (err) {
     console.error("DELETE /api/admin/categories/:id error:", err);
@@ -1570,6 +1651,9 @@ app.post("/api/payments/sslcommerz/init", verifyAuth, async (req, res) => {
     if (!listing) {
       return res.status(404).json({ error: "Listing not found." });
     }
+    if (String(listing.sellerId) === req.user.id) {
+      return res.status(403).json({ error: "You cannot buy your own listing." });
+    }
     if (listing.status === "sold") {
       return res.status(400).json({ error: "This item has already been sold." });
     }
@@ -1581,7 +1665,11 @@ app.post("/api/payments/sslcommerz/init", verifyAuth, async (req, res) => {
 
     const tranId = `TXN_${Date.now()}_${Math.floor(Math.random() * 10000)}`;
     const clientUrl = process.env.CLIENT_URL || "http://localhost:3000";
-    const serverUrl = process.env.SERVER_URL || `http://localhost:${PORT}`;
+    const serverUrl =
+      process.env.SERVER_URL ||
+      process.env.BASE_URL ||
+      process.env.BETTER_AUTH_URL ||
+      `http://localhost:${PORT}`;
 
     const newOrder = {
       listingId: String(listing._id),
@@ -1717,7 +1805,6 @@ app.post("/api/payments/sslcommerz/cancel/:tranId", async (req, res) => {
   res.redirect(`${clientUrl}/payment/fail?tranId=${tranId}&cancelled=true`);
 });
 
-
 // Kono specific seller-er shob authentic reviews + average rating
 app.get("/api/reviews/seller/:sellerId", async (req, res) => {
   try {
@@ -1745,18 +1832,13 @@ app.get("/api/reviews/seller/:sellerId", async (req, res) => {
   }
 });
 
-
-
 // ================= START SERVER =================
-async function start() {
-  await connectDB();
-  app.listen(PORT, () => {
-    console.log(`🚀 Server running at http://localhost:${PORT}`);
+if (process.env.VERCEL !== "1") {
+  connectDB().then(() => {
+    app.listen(PORT, () => {
+      console.log(`🚀 Server running at http://localhost:${PORT}`);
+    });
   });
 }
 
-
-
-
-
-start();
+export default app;
