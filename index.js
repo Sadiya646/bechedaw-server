@@ -1293,8 +1293,8 @@ app.patch("/api/admin/users/:userId/block", verifyAuth, verifyAdmin, async (req,
     const { isBlocked } = req.body;
 
     const userFilter = ObjectId.isValid(userId)
-      ? { _id: new ObjectId(userId) }
-      : { id: userId };
+      ? { $or: [{ _id: new ObjectId(userId) }, { id: userId }] }
+      : { $or: [{ _id: userId }, { id: userId }] };
 
     const targetUser = await db.collection("user").findOne(userFilter);
     if (!targetUser) {
@@ -1312,10 +1312,24 @@ app.patch("/api/admin/users/:userId/block", verifyAuth, verifyAdmin, async (req,
       },
     });
 
+    // Force-logout: Delete all active BetterAuth sessions when blocking
+    if (isBlocked) {
+      const targetIds = [
+        String(targetUser._id),
+        targetUser.id ? String(targetUser.id) : null,
+      ].filter(Boolean);
+
+      await db.collection("session").deleteMany({
+        userId: { $in: targetIds },
+      });
+    }
+
     res.json({
       success: true,
       isBlocked: Boolean(isBlocked),
-      message: isBlocked ? "User has been blocked." : "User has been unblocked.",
+      message: isBlocked
+        ? "User has been blocked and logged out."
+        : "User has been unblocked.",
     });
   } catch (err) {
     console.error("PATCH /api/admin/users/:userId/block error:", err);
