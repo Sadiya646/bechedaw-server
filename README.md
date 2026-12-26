@@ -1,10 +1,10 @@
 
-# LoopMart (Bechedaw.com) — Server
+# LoopMart — Server
 
-The REST API backend for **LoopMart (Bechedaw.com)**, built with Node.js, Express.js, and MongoDB. It handles authentication verification, role-based access control, listings moderation, order/payment workflows with SSLCommerz, dashboard analytics, and the Google Gemini AI assistant.
+The REST API backend for **LoopMart**, built with Node.js, Express.js, and MongoDB. It handles authentication verification, role-based access control, listings moderation, order/payment workflows with SSLCommerz, dashboard analytics, and the Google Gemini AI assistant.
 
 ## Live API
-- **API Base URL:** https://your-backend-url.vercel.app
+- **API Base URL:** https://bechedaw-server-murex.vercel.app/
 
 ## Key Features
 - **Authentication & Authorization:** Better Auth JWT verification and role-based middleware for `admin`, `seller`, and `user`.
